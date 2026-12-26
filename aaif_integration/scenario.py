@@ -11,16 +11,18 @@ from string import Template
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import Literal
 from uuid import uuid4
 
 import httpx
 import uvicorn
+from mcp.shared.exceptions import McpError
 from opensandbox.config import ConnectionConfig
 
 from cancellation import cancel_a2a_task, cancel_tree
 from demo import ROOT, eventually, free_port, mcp_session, port_open, release_arguments, stop_process, tool_output
 from ledger import (
-    create_authorized_execution, create_execution, effect_seq, get_execution, get_state, init_db,
+    check_release_grant, create_authorized_execution, create_execution, effect_seq, get_execution, get_state, init_db,
     mark_controller_cancelled, release_test_gate, transition_execution,
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
@@ -31,6 +33,7 @@ from aaif_integration.prerequisites import TOOLS, executable, sandbox_environmen
 
 
 CONFIG = Path(__file__).resolve().parent
+LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"]
 
 
 def new_listener() -> socket.socket:
@@ -95,7 +98,7 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
         await asyncio.gather(waiter, return_exceptions=True)
 
 
-async def run_scenario() -> dict:
+async def run_scenario(*, fault: LiveFault | None = None) -> dict:
     gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
     router_binary = executable("aigw", "LASTSIGNAL_AGENT_ROUTER")
     goose_binary = executable("goose", "LASTSIGNAL_GOOSE")
@@ -136,7 +139,8 @@ async def run_scenario() -> dict:
         test_agent = SandboxTestAgent(db, agent.execution_id, sandbox.execution_id, ConnectionConfig(
             domain=f"127.0.0.1:{sandbox_port}", api_key=sandbox_key, use_server_proxy=True, disable_metrics=True,
         ))
-        await stack.enter_async_context(serve(test_agent.app(a2a_url), local["a2a"]))
+        a2a_service = await stack.enter_async_context(AsyncExitStack())
+        await a2a_service.enter_async_context(serve(test_agent.app(a2a_url), local["a2a"]))
 
         stack.push_async_callback(test_agent.close)
 
@@ -249,12 +253,30 @@ async def run_scenario() -> dict:
                 transition_execution(db, cancel_model.execution_id, "cancelled")
                 await asyncio.wait_for(providers.client_disconnect_observed.wait(), timeout=10)
 
+                reply_dropped = False
+
+                async def drop_cancel_reply(response):
+                    nonlocal reply_dropped
+                    await response.aread()
+                    payload = response.json()
+                    if payload.get("result", {}).get("status", {}).get("state") == "canceled":
+                        reply_dropped = True
+                        raise httpx.ReadError("Injected loss of the A2A cancellation reply", request=response.request)
+
                 async def cancel_agent(execution):
+                    if fault == "a2a_reply_lost":
+                        async with httpx.AsyncClient(
+                            trust_env=False, timeout=30, event_hooks={"response": [drop_cancel_reply]},
+                        ) as faulty_client:
+                            return await cancel_a2a_task(db, execution, faulty_client, a2a_url, task_id=task_id)
                     return await cancel_a2a_task(db, execution, client, a2a_url, task_id=task_id)
 
                 delivered = await cancel_tree(db, root_id, {"test_agent": cancel_agent}, timeout=30)
-                if not any(item["kind"] == "test_agent" and item.get("response") == "canceled"
-                           for item in delivered):
+                agent_delivery = next(item for item in delivered if item["kind"] == "test_agent")
+                if fault == "a2a_reply_lost":
+                    if not reply_dropped or agent_delivery["delivery"] != "failed":
+                        raise RuntimeError(f"Expected a lost A2A cancellation reply: {agent_delivery}")
+                elif agent_delivery.get("response") != "canceled":
                     raise RuntimeError(f"A2A did not confirm cancellation: {delivered}")
                 providers.release_delayed_output.set()
                 proposed_id = await stream
@@ -267,6 +289,25 @@ async def run_scenario() -> dict:
                         "start_release", release_arguments(proposed_id, root_id, authority.grant)
                     )
                 late_denied = result.isError and policy.denials == 1 and get_execution(db, late_id) is None
+                fault_evidence = None
+                if fault == "gateway_outage":
+                    await grpc_server.stop(0)
+                    probe_id = f"outage-{uuid4().hex}"
+                    other_root = unrelated.execution.execution_id
+                    check_release_grant(db, other_root, unrelated.grant)
+                    async with mcp_session(mcp_url) as session:
+                        try:
+                            probe = await session.call_tool(
+                                "start_release", release_arguments(probe_id, other_root, unrelated.grant)
+                            )
+                        except McpError as exc:
+                            rejected = exc.error.code == -32603
+                        else:
+                            rejected = probe.isError
+                    fault_evidence = {
+                        "name": fault, "passed": rejected and get_execution(db, probe_id) is None,
+                        "valid_grant_rejected": rejected, "probe_registered": get_execution(db, probe_id) is not None,
+                    }
                 release_test_gate(db, running_id)
                 release_test_gate(db, other_id)
                 await eventually(lambda: worker.poll() is not None)
@@ -288,14 +329,29 @@ async def run_scenario() -> dict:
                 async def observe_sandbox(_execution):
                     return await test_agent.observe_sandbox()
 
-                receipt = await verify_stop(db, root_id, {
+                probes = {
                     "controller": observe_controller, "model_response": observe_model, "goose_review": observe_goose,
                     "test_agent": observe_agent, "sandbox": observe_sandbox,
-                }, compute_only_ids=[root_id, model.execution_id, cancel_model.execution_id, goose.execution_id,
-                                     agent.execution_id, sandbox.execution_id])
+                }
+                compute_only = [root_id, model.execution_id, cancel_model.execution_id, goose.execution_id,
+                                agent.execution_id, sandbox.execution_id]
+                receipt = await verify_stop(db, root_id, probes, compute_only_ids=compute_only)
                 runtime = {operation.execution_id: operation.runtime for operation in receipt.operations}
+                if fault == "a2a_reply_lost":
+                    fault_evidence = {
+                        "name": fault, "passed": reply_dropped and runtime[agent.execution_id].state == "stopped",
+                        "delivery": agent_delivery["delivery"], "final_state": runtime[agent.execution_id].state,
+                    }
+                elif fault == "a2a_status_unavailable":
+                    await a2a_service.aclose()
+                    unavailable = await verify_stop(db, root_id, probes, compute_only_ids=compute_only)
+                    fault_evidence = {
+                        "name": fault, "passed": unavailable.verdict == "indeterminate",
+                        "receipt": asdict(unavailable),
+                    }
                 return {
                     "receipt": asdict(receipt),
+                    **({"fault": fault_evidence} if fault_evidence is not None else {}),
                     "checks": {
                         "goose_reviewed_via_mcp": providers.reviewed_release,
                         "agents_md_observed": providers.project_context_seen,

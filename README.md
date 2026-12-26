@@ -2,6 +2,62 @@
 
 Verifiable distributed cancellation across the agentic AI ecosystem.
 
+## Phase 7: fault injection and benchmarks
+
+```bash
+uv run --locked python -m benchmarks --repetitions 5 --seed 7 --output benchmark.json
+uv run --locked --extra aaif python -m benchmarks --repetitions 5 --seed 7 --live --output benchmark-live.json
+```
+
+The local matrix runs four modes on each of the 14 roadmap cases. The three
+transaction schedules under T08 yield 16 schedules per mode. A seed controls
+trial order. Each trial uses a fresh SQLite database, and a worker in the
+contended schedule may legitimately win either side of the race. Use
+`--case T03` to select a case and repeat the option to select several.
+
+| Mode | How it handles Stop |
+| --- | --- |
+| `controller_only` | Stops the controller. The benchmark models a UI that reports success from that signal. |
+| `cooperative` | Dispatches cancellation through the registered adapters. The benchmark models a UI that reports success after all delivery calls respond. |
+| `fenced` | Adds execution-grant revocation to cooperative cancellation. |
+| `verified` | Adds fresh runtime checks and effect reconciliation through the Stop Receipt. |
+
+| Case | Fault or control |
+| --- | --- |
+| T01 | Stop before delegation |
+| T02 | Cancel a running A2A task |
+| T03 | Receive a cancellation reply while the worker remains active |
+| T04 | Lose cancellation delivery for a queued release |
+| T05 | Route a fallback model's tool proposal after Stop |
+| T06 | Retry an existing operation with its original grant |
+| T07 | Stop a background subprocess and check its exit |
+| T08 | Commit before Stop, after Stop, or with competing SQLite writers |
+| T09 | Lose the release response after a durable commit and reconcile the effect |
+| T10 | Process a stopped release and an unrelated release on a shared worker path |
+| T11 | Deny access to the execution authority data |
+| T12 | Start a fresh worker process against the persisted revoked grant |
+| T13 | Lose the A2A task ID after dispatch |
+| T14 | Use the separate control credential after revocation |
+
+The local matrix uses scripted transports with the LastSignal ledger,
+worker checkpoint, cancellation adapters, and verifier. `--live` adds four
+OpenEnv episodes on the Phase 6 stack. The healthy run is followed by a real
+ExtMCP policy outage, an intercepted A2A cancellation reply, and a fresh
+verification after the A2A server shuts down. The outaged gateway must reject
+a release with a still-valid grant. An independently observed stop can settle
+the lost reply, while the unavailable status endpoint yields an
+`indeterminate` receipt. The live MCP path uses the application's release tools.
+
+The JSON report includes raw decisions, effect sequences, outcome counts, and
+median and nearest-rank p95 timings with sample counts. It distinguishes
+effects after the controller's Stop from effects after durable revocation
+and measures a false success against the boundary used in that mode's
+report. An active or unobservable operation censors the observed settlement
+time. The no-Stop controls time release submission through commit in each mode
+to show local overhead. The live episode durations include service startup.
+These timings describe the measured host and scripted workloads. Trial
+errors and failed live episode checks produce a nonzero exit.
+
 ## Phase 6: AAIF integration episode
 
 Phase 6 runs all ten AAIF projects in one synthetic release exercise. It uses
@@ -106,8 +162,7 @@ effect pending. The demo explicitly declares its controller, local sandbox,
 and A2A fixture compute-only. Other operation kinds need effect coverage for
 a verified receipt. An earlier committed release remains recorded.
 
-The eight-phase roadmap continues with fault injection and benchmarks in Phase 7
-and packaging and open-source release in Phase 8.
+The eight-phase roadmap ends with packaging and open-source release in Phase 8.
 
 ## Phase 4: revocable execution authority
 
@@ -275,6 +330,7 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 - `demo.py`: scripted agent/controller, deterministic test schedule and assertions.
 - `verify_demo.py`: Stop Receipt experiment with local, A2A, and release evidence.
 - `aaif_integration/`: upstream gateway configuration and the OpenEnv episode.
+- `benchmarks/`: fault cases, comparable cancellation modes, and JSON benchmark reports.
 
 ## Tests
 
