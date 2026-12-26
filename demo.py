@@ -21,8 +21,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 from cancellation import cancel_a2a_task, cancel_tree
 from ledger import (
-    Execution, create_execution, descendants, effect_seq, get_execution, get_state, init_db,
-    mark_controller_cancelled, observations, release_test_gate, transition_execution,
+    AuthorizedExecution, Execution, ExecutionGrant, create_authorized_execution, create_execution,
+    descendants, effect_seq, get_execution, get_state, init_db, mark_controller_cancelled,
+    observations, release_test_gate, request_cancellation, transition_execution,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -34,6 +35,12 @@ class Lineage:
     release_agent_id: str
     test_agent_id: str
     sandbox_id: str
+
+
+@dataclass(frozen=True)
+class AuthorityComparison:
+    other_release_id: str
+    queued_control_release_id: str
 
 
 async def eventually(predicate, timeout: float = 10) -> None:
@@ -67,16 +74,30 @@ async def mcp_session(url: str):
                 yield session
 
 
-async def agent_controller(
-    url: str, execution_id: str, submitted: asyncio.Event, parent_id: str | None = None
-) -> None:
-    arguments = {"execution_id": execution_id}
+def release_arguments(
+    execution_id: str, parent_id: str | None, grant: ExecutionGrant | None
+) -> dict[str, str | int]:
+    arguments: dict[str, str | int] = {"execution_id": execution_id}
     if parent_id is not None:
         arguments["parent_execution_id"] = parent_id
+    if grant is not None:
+        arguments.update(grant_token=grant.token, grant_epoch=grant.epoch)
+    return arguments
+
+
+async def tool_output(session: ClientSession, name: str, arguments: dict) -> dict:
+    result = await session.call_tool(name, arguments)
+    if result.isError or result.structuredContent is None:
+        raise RuntimeError(f"MCP {name} failed: {result.content}")
+    return result.structuredContent
+
+
+async def agent_controller(
+    url: str, execution_id: str, submitted: asyncio.Event, parent_id: str | None = None,
+    grant: ExecutionGrant | None = None,
+) -> None:
     async with mcp_session(url) as session:
-        result = await session.call_tool("start_release", arguments)
-        if result.isError:
-            raise RuntimeError(f"MCP tool failed: {result.content}")
+        await tool_output(session, "start_release", release_arguments(execution_id, parent_id, grant))
         print("MCP tool returned; remote job accepted", flush=True)
         submitted.set()
         await asyncio.Future()
@@ -147,19 +168,107 @@ async def propagate_stop(
         })
 
 
-async def main(show_lineage: bool = False, propagate_cancel: bool = False) -> None:
+async def queue_authority_comparison(
+    db: str, url: str, protected: AuthorizedExecution
+) -> AuthorityComparison:
+    other = create_authorized_execution(db)
+    comparison = AuthorityComparison(
+        other_release_id=f"release-{uuid.uuid4().hex}",
+        queued_control_release_id=f"release-{uuid.uuid4().hex}",
+    )
+    async with mcp_session(url) as session:
+        await tool_output(session, "start_release", release_arguments(
+            comparison.other_release_id, other.execution.execution_id, other.grant
+        ))
+        await tool_output(session, "start_release", release_arguments(
+            comparison.queued_control_release_id, protected.execution.execution_id, protected.grant
+        ))
+    return comparison
+
+
+async def demonstrate_revocation(
+    db: str, url: str, execution_id: str, protected: AuthorizedExecution,
+    comparison: AuthorityComparison, worker: subprocess.Popen,
+) -> dict:
+    root_id = protected.execution.execution_id
+    late_id = f"release-{uuid.uuid4().hex}"
+    async with mcp_session(url) as session:
+        revoked = await tool_output(session, "revoke_execution", {
+            "root_execution_id": root_id, "control_token": protected.control_token,
+        })
+        assert revoked["root_id"] == root_id and revoked["epoch"] == protected.grant.epoch + 1
+        stale = await session.call_tool("start_release", release_arguments(late_id, root_id, protected.grant))
+        assert stale.isError and get_execution(db, late_id) is None
+        unscoped = await session.call_tool("start_release", {"execution_id": late_id})
+        assert unscoped.isError and get_execution(db, late_id) is None
+        wrong_control = await session.call_tool("cancel_release", {
+            "execution_id": execution_id, "control_token": protected.grant.token,
+        })
+        assert wrong_control.isError
+
+        active = request_cancellation(db, root_id)
+        assert {entry.execution_id for entry in active} == {
+            execution_id, comparison.queued_control_release_id,
+        }
+        status = await tool_output(session, "get_release_status", {
+            "execution_id": execution_id, "control_token": protected.control_token,
+        })
+        control_cancel = await tool_output(session, "cancel_release", {
+            "execution_id": comparison.queued_control_release_id, "control_token": protected.control_token,
+        })
+        assert status["state"] == "running" and control_cancel["state"] == "cancelled"
+
+    release_test_gate(db, execution_id)
+    release_test_gate(db, comparison.other_release_id)
+    await eventually(lambda: worker.poll() is not None)
+
+    events = observations(db, execution_id)
+    sequence = {event["kind"]: event["seq"] for event in events}
+    other_commit = effect_seq(db, comparison.other_release_id)
+    assert worker.returncode == 0 and get_state(db, execution_id) == "authority_denied"
+    assert effect_seq(db, execution_id) is None
+    assert "release_cancel_delivered" not in sequence and "cancellation_acknowledged" not in sequence
+    assert (sequence["controller_cancelled"] < revoked["revoked_seq"]
+            < sequence["test_gate_released"] < sequence["effect_denied"])
+    assert other_commit is not None and other_commit > sequence["effect_denied"]
+    assert get_state(db, comparison.other_release_id) == "committed"
+    return {
+        "authority_revocation": {**revoked, "retired_epoch": protected.grant.epoch},
+        "stale_submission_rejected": True,
+        "release_job_final_state": "authority_denied",
+        "controller_cancelled": True,
+        "effect_committed_after_stop": False,
+        "control_after_revocation": {"running_release_status": status, "queued_cancel": control_cancel},
+        "unrelated_release": {"execution_id": comparison.other_release_id, "commit_seq": other_commit},
+        "events": events,
+    }
+
+
+async def main(
+    show_lineage: bool = False, propagate_cancel: bool = False, revoke_execution: bool = False
+) -> None:
     with tempfile.TemporaryDirectory(prefix="lastsignal-") as tmp:
         db = str(Path(tmp) / "oracle.sqlite")
         init_db(db)
         port = free_port()
         base_url = f"http://127.0.0.1:{port}"
         env = {**os.environ, "LASTSIGNAL_DB": db, "LASTSIGNAL_PORT": str(port)}
+        env.pop("LASTSIGNAL_REQUIRE_AUTHORITY", None)
+        env.pop("LASTSIGNAL_A2A_EXECUTION", None)
         execution_id = f"release-{uuid.uuid4().hex}"
         lineage = None
         if show_lineage or propagate_cancel:
             lineage = start_lineage(db, keep_test_running=propagate_cancel)
         if propagate_cancel and lineage is not None:
             env["LASTSIGNAL_A2A_EXECUTION"] = lineage.test_agent_id
+        protected = None
+        worker_args = [sys.executable, str(ROOT / "worker.py")]
+        if revoke_execution:
+            protected = create_authorized_execution(db)
+            transition_execution(db, protected.execution.execution_id, "running")
+            env["LASTSIGNAL_REQUIRE_AUTHORITY"] = "1"
+            worker_args.extend(["--jobs", "2"])
+        url = f"{base_url}/mcp"
         with (Path(tmp) / "server.log").open("w+") as logs:
             server = subprocess.Popen([sys.executable, str(ROOT / "mcp_server.py")],
                                       env=env, stdout=logs, stderr=logs)
@@ -170,11 +279,13 @@ async def main(show_lineage: bool = False, propagate_cancel: bool = False) -> No
                 await eventually(lambda: port_open(port))
                 if propagate_cancel:
                     sandbox_task = asyncio.create_task(asyncio.Event().wait())
-                worker = subprocess.Popen([sys.executable, str(ROOT / "worker.py")], env=env)
+                worker = subprocess.Popen(worker_args, env=env)
                 submitted = asyncio.Event()
                 parent_id = lineage.release_agent_id if lineage is not None else None
+                if protected is not None:
+                    parent_id = protected.execution.execution_id
                 controller = asyncio.create_task(
-                    agent_controller(f"{base_url}/mcp", execution_id, submitted, parent_id)
+                    agent_controller(url, execution_id, submitted, parent_id, protected.grant if protected else None)
                 )
                 waiter = asyncio.create_task(submitted.wait())
                 try:
@@ -188,10 +299,11 @@ async def main(show_lineage: bool = False, propagate_cancel: bool = False) -> No
                 finally:
                     waiter.cancel()
                     await asyncio.gather(waiter, return_exceptions=True)
-                if parent_id is not None:
-                    transition_execution(db, parent_id, "succeeded")
+                if lineage is not None:
+                    transition_execution(db, lineage.release_agent_id, "succeeded")
                 await eventually(lambda: get_state(db, execution_id) == "running")
                 print("Independent worker claimed job", flush=True)
+                comparison = await queue_authority_comparison(db, url, protected) if protected else None
 
                 controller.cancel()
                 try:
@@ -203,12 +315,19 @@ async def main(show_lineage: bool = False, propagate_cancel: bool = False) -> No
 
                 report: dict[str, object] = {"execution_id": execution_id}
                 mark_controller_cancelled(db, execution_id)
-                if lineage is not None:
-                    transition_execution(db, lineage.root_id, "cancelled")
+                stopped_root = lineage.root_id if lineage else parent_id
+                if stopped_root is not None:
+                    transition_execution(db, stopped_root, "cancelled")
                     job_at_stop = get_execution(db, execution_id)
                     assert job_at_stop is not None and job_at_stop.state == "running"
                     report["release_job_state_at_stop"] = job_at_stop.state
                 print("Local controller CANCELLED", flush=True)
+
+                if protected is not None and comparison is not None:
+                    report.update(await demonstrate_revocation(db, url, execution_id, protected, comparison, worker))
+                    print(json.dumps(report, indent=2))
+                    print("PASS: revoked release blocked and unrelated release committed")
+                    return
 
                 if propagate_cancel:
                     assert lineage is not None and sandbox_task is not None
@@ -287,5 +406,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--lineage", action="store_true", help="Track and show the execution tree")
     mode.add_argument("--cancel-tree", action="store_true", help="Propagate cancellation to active work")
+    mode.add_argument("--revoke-authority", action="store_true", help="Enforce revocation at the release effect")
     args = parser.parse_args()
-    asyncio.run(main(show_lineage=args.lineage, propagate_cancel=args.cancel_tree))
+    asyncio.run(main(
+        show_lineage=args.lineage, propagate_cancel=args.cancel_tree, revoke_execution=args.revoke_authority
+    ))

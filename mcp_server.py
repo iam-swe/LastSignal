@@ -8,31 +8,56 @@ from starlette.applications import Starlette
 from starlette.routing import Mount, Route
 
 from a2a_fixture import A2AFixture
-from ledger import cancel_release_job, create_job, get_state, init_db
+from ledger import (
+    AuthorityDenied, ExecutionGrant, cancel_release_job, create_job, get_release_job_status,
+    init_db, revoke_authority,
+)
 
 DB = os.environ["LASTSIGNAL_DB"]
 PORT = int(os.environ.get("LASTSIGNAL_PORT", "8765"))
+REQUIRE_AUTHORITY = os.environ.get("LASTSIGNAL_REQUIRE_AUTHORITY") == "1"
 
 mcp = FastMCP("mock-release-service", host="127.0.0.1", port=PORT)
 
 
 @mcp.tool()
-def start_release(execution_id: str, parent_execution_id: str | None = None) -> dict[str, str]:
+def start_release(
+    execution_id: str, parent_execution_id: str | None = None,
+    grant_token: str | None = None, grant_epoch: int | None = None,
+) -> dict[str, str]:
     """Enqueue a simulated release, optionally as a child of an existing execution."""
-    create_job(DB, execution_id, parent_id=parent_execution_id)
+    grant = None
+    if grant_token is not None and grant_epoch is not None:
+        grant = ExecutionGrant(epoch=grant_epoch, token=grant_token)
+    elif REQUIRE_AUTHORITY or grant_token is not None or grant_epoch is not None:
+        raise AuthorityDenied("Valid execution grant required")
+    create_job(DB, execution_id, parent_id=parent_execution_id, grant=grant)
     return {"execution_id": execution_id, "state": "queued"}
 
 
 @mcp.tool()
-def get_release_status(execution_id: str) -> dict[str, str]:
+def get_release_status(execution_id: str, control_token: str | None = None) -> dict[str, str]:
     """Check the mock release job."""
-    return {"execution_id": execution_id, "state": get_state(DB, execution_id) or "unknown"}
+    state = get_release_job_status(
+        DB, execution_id, control_token=control_token, require_control=REQUIRE_AUTHORITY
+    )
+    return {"execution_id": execution_id, "state": state or "unknown"}
 
 
 @mcp.tool()
-def cancel_release(execution_id: str) -> dict[str, str]:
+def cancel_release(execution_id: str, control_token: str | None = None) -> dict[str, str]:
     """Request cancellation of the simulated release job by execution ID."""
-    return {"execution_id": execution_id, "state": cancel_release_job(DB, execution_id)}
+    state = cancel_release_job(
+        DB, execution_id, control_token=control_token, require_control=REQUIRE_AUTHORITY
+    )
+    return {"execution_id": execution_id, "state": state}
+
+
+@mcp.tool()
+def revoke_execution(root_execution_id: str, control_token: str) -> dict[str, str | int]:
+    """Revoke a protected root's execution grant using its separate control credential."""
+    revocation = revoke_authority(DB, root_execution_id, control_token=control_token)
+    return {"root_id": root_execution_id, "epoch": revocation.epoch, "revoked_seq": revocation.seq}
 
 
 def run_with_a2a(execution_id: str) -> None:
