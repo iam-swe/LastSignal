@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
+import secrets
 import sqlite3
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 
@@ -15,6 +18,29 @@ class Execution:
     root_id: str
     kind: str
     state: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionGrant:
+    epoch: int
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedExecution:
+    execution: Execution
+    grant: ExecutionGrant
+    control_token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Revocation:
+    epoch: int
+    seq: int
+
+
+class AuthorityDenied(ValueError):
+    """An operation lacks valid authority for its execution."""
 
 
 RELEASE_JOB_KIND = "mcp_release"
@@ -55,6 +81,18 @@ CREATE TABLE IF NOT EXISTS cancellation_requests (
     request_seq INTEGER NOT NULL REFERENCES events(seq),
     release_delivery_seq INTEGER REFERENCES events(seq)
 );
+CREATE TABLE IF NOT EXISTS execution_authorities (
+    root_id TEXT PRIMARY KEY NOT NULL REFERENCES executions(execution_id),
+    epoch INTEGER NOT NULL CHECK (epoch > 0),
+    grant_digest BLOB NOT NULL,
+    control_digest BLOB NOT NULL,
+    expires_at REAL NOT NULL,
+    revoked_seq INTEGER REFERENCES events(seq)
+);
+CREATE TABLE IF NOT EXISTS release_grants (
+    execution_id TEXT PRIMARY KEY NOT NULL REFERENCES executions(execution_id),
+    epoch INTEGER NOT NULL CHECK (epoch > 0)
+);
 """
 
 
@@ -84,8 +122,38 @@ def init_db(db: str | Path) -> None:
         )
 
 
+def _token_digest(token: str) -> bytes:
+    return sha256(token.encode()).digest()
+
+
+def _check_control(digest: bytes | None, token: str | None, *, required: bool = False) -> None:
+    if digest is None and token is None and not required:
+        return
+    if digest is None or token is None or not secrets.compare_digest(digest, _token_digest(token)):
+        raise AuthorityDenied("Valid control authority required")
+
+
+def _check_execution_grant(
+    conn: sqlite3.Connection, root_id: str, grant: ExecutionGrant | None
+) -> None:
+    authority = conn.execute(
+        "SELECT epoch, grant_digest, expires_at, revoked_seq FROM execution_authorities WHERE root_id = ?",
+        (root_id,),
+    ).fetchone()
+    if authority is None and grant is None:
+        return
+    if (authority is None or grant is None or grant.epoch != authority["epoch"]
+            or authority["revoked_seq"] is not None or time() >= authority["expires_at"]
+            or not secrets.compare_digest(authority["grant_digest"], _token_digest(grant.token))):
+        raise AuthorityDenied("Valid execution grant required")
+
+
 def _insert_execution(
-    conn: sqlite3.Connection, execution_id: str, parent_id: str | None, kind: str
+    conn: sqlite3.Connection,
+    execution_id: str,
+    parent_id: str | None,
+    kind: str,
+    grant: ExecutionGrant | None = None,
 ) -> Execution:
     root_id = execution_id
     if parent_id is not None:
@@ -94,6 +162,8 @@ def _insert_execution(
         ).fetchone()
         if parent is None:
             raise ValueError(f"Unknown parent execution: {parent_id}")
+        root_id = parent["root_id"]
+        _check_execution_grant(conn, root_id, grant)
         stopped_ancestor = conn.execute(
             """
             WITH RECURSIVE ancestors(execution_id, parent_id) AS (
@@ -109,7 +179,8 @@ def _insert_execution(
         ).fetchone()
         if stopped_ancestor is not None:
             raise ValueError(f"Cancellation requested in ancestry of execution: {parent_id}")
-        root_id = parent["root_id"]
+    elif grant is not None:
+        raise AuthorityDenied("Execution grant requires a registered parent")
 
     execution = Execution(execution_id, parent_id, root_id, kind, "queued")
     conn.execute(
@@ -124,14 +195,60 @@ def _insert_execution(
 
 
 def create_execution(
-    db: str | Path, *, kind: str, parent_id: str | None = None
+    db: str | Path, *, kind: str, parent_id: str | None = None, grant: ExecutionGrant | None = None
 ) -> Execution:
     """Register a new queued execution and inherit the parent's root."""
     if kind == RELEASE_JOB_KIND:
         raise ValueError("Register release jobs with create_job")
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        return _insert_execution(conn, str(uuid4()), parent_id, kind)
+        return _insert_execution(conn, str(uuid4()), parent_id, kind, grant)
+
+
+def create_authorized_execution(
+    db: str | Path, *, kind: str = "controller", ttl_seconds: int = 300
+) -> AuthorizedExecution:
+    """Create a protected root and issue its execution and control credentials."""
+    if kind == RELEASE_JOB_KIND:
+        raise ValueError("Register release jobs with create_job")
+    if type(ttl_seconds) is not int or ttl_seconds <= 0:
+        raise ValueError("Grant lifetime must be a positive number of seconds")
+    grant = ExecutionGrant(epoch=1, token=secrets.token_urlsafe(32))
+    control_token = secrets.token_urlsafe(32)
+    with closing(connect(db)) as conn, conn:
+        execution = _insert_execution(conn, str(uuid4()), None, kind)
+        conn.execute(
+            """
+            INSERT INTO execution_authorities (root_id, epoch, grant_digest, control_digest, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (execution.execution_id, grant.epoch, _token_digest(grant.token),
+             _token_digest(control_token), time() + ttl_seconds),
+        )
+        return AuthorizedExecution(execution, grant, control_token)
+
+
+def revoke_authority(db: str | Path, root_id: str, *, control_token: str) -> Revocation:
+    """Retire the root grant and return the durable revocation event."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        authority = conn.execute(
+            "SELECT epoch, control_digest, revoked_seq FROM execution_authorities WHERE root_id = ?",
+            (root_id,),
+        ).fetchone()
+        if authority is None:
+            raise AuthorityDenied("Valid control authority required for a protected root")
+        _check_control(authority["control_digest"], control_token)
+        if authority["revoked_seq"] is not None:
+            return Revocation(authority["epoch"], authority["revoked_seq"])
+
+        epoch = authority["epoch"] + 1
+        seq = record(conn, root_id, "authority_revoked")
+        conn.execute(
+            "UPDATE execution_authorities SET epoch = ?, revoked_seq = ? WHERE root_id = ?",
+            (epoch, seq, root_id),
+        )
+        return Revocation(epoch, seq)
 
 
 def get_execution(db: str | Path, execution_id: str) -> Execution | None:
@@ -225,29 +342,61 @@ def record(conn: sqlite3.Connection, execution_id: str, kind: str) -> int:
     return int(cursor.lastrowid)
 
 
-def create_job(db: str | Path, execution_id: str, *, parent_id: str | None = None) -> None:
+def create_job(
+    db: str | Path, execution_id: str, *, parent_id: str | None = None,
+    grant: ExecutionGrant | None = None,
+) -> None:
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        _insert_execution(conn, execution_id, parent_id, RELEASE_JOB_KIND)
+        _insert_execution(conn, execution_id, parent_id, RELEASE_JOB_KIND, grant)
         conn.execute(
             "INSERT INTO jobs(execution_id, state) VALUES (?, 'queued')",
             (execution_id,),
         )
+        if grant is not None:
+            conn.execute(
+                "INSERT INTO release_grants (execution_id, epoch) VALUES (?, ?)",
+                (execution_id, grant.epoch),
+            )
         record(conn, execution_id, "job_accepted")
 
 
-def cancel_release_job(db: str | Path, execution_id: str) -> str:
+def _release_for_control(
+    conn: sqlite3.Connection, execution_id: str, control_token: str | None, require_control: bool
+) -> sqlite3.Row | None:
+    job = conn.execute(
+        """
+        SELECT jobs.state, cancellation_requests.release_delivery_seq, execution_authorities.control_digest
+        FROM jobs
+        JOIN executions USING (execution_id)
+        LEFT JOIN cancellation_requests USING (execution_id)
+        LEFT JOIN execution_authorities USING (root_id)
+        WHERE jobs.execution_id = ?
+        """,
+        (execution_id,),
+    ).fetchone()
+    if job is not None:
+        _check_control(job["control_digest"], control_token, required=require_control)
+    return job
+
+
+def get_release_job_status(
+    db: str | Path, execution_id: str, *, control_token: str | None = None,
+    require_control: bool = False,
+) -> str | None:
+    with closing(connect(db)) as conn:
+        job = _release_for_control(conn, execution_id, control_token, require_control)
+        return job["state"] if job else None
+
+
+def cancel_release_job(
+    db: str | Path, execution_id: str, *, control_token: str | None = None,
+    require_control: bool = False,
+) -> str:
     """Deliver cancellation to the release service and return its current outcome."""
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        job = conn.execute(
-            """
-            SELECT jobs.state, cancellation_requests.release_delivery_seq
-            FROM jobs LEFT JOIN cancellation_requests USING (execution_id)
-            WHERE jobs.execution_id = ?
-            """,
-            (execution_id,),
-        ).fetchone()
+        job = _release_for_control(conn, execution_id, control_token, require_control)
         if job is None:
             raise ValueError(f"Unknown release job: {execution_id}")
         if job["state"] not in ACTIVE_STATES:
@@ -286,27 +435,47 @@ def commit_released_job(db: str | Path, execution_id: str) -> bool:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             """
-            SELECT jobs.state, jobs.gate_open, cancellation_requests.release_delivery_seq
-            FROM jobs LEFT JOIN cancellation_requests USING (execution_id)
+            SELECT jobs.state, jobs.gate_open, cancellation_requests.release_delivery_seq,
+                   release_grants.epoch AS admitted_epoch, execution_authorities.epoch AS current_epoch,
+                   execution_authorities.expires_at, execution_authorities.revoked_seq
+            FROM jobs
+            JOIN executions USING (execution_id)
+            LEFT JOIN cancellation_requests USING (execution_id)
+            LEFT JOIN release_grants USING (execution_id)
+            LEFT JOIN execution_authorities USING (root_id)
             WHERE jobs.execution_id = ?
             """,
             (execution_id,),
         ).fetchone()
         if row is None or row["state"] == "queued":
             raise ValueError(f"Release job has not been claimed: {execution_id}")
-        if row["state"] in {"committed", "cancelled"}:
+        if row["state"] in {"committed", "cancelled", "authority_denied"}:
             return True
         if row["release_delivery_seq"] is not None:
             _acknowledge_release_cancellation(conn, execution_id)
             return True
         if not row["gate_open"]:
             return False
+        # Revocation uses the same SQLite write transaction boundary as this effect.
+        if not _can_commit_effect(row):
+            record(conn, execution_id, "effect_denied")
+            _set_release_state(conn, execution_id, job_state="authority_denied", execution_state="failed")
+            return True
         seq = record(conn, execution_id, "effect_committed")
         conn.execute(
             "INSERT INTO effects (execution_id, commit_seq) VALUES (?, ?)", (execution_id, seq)
         )
         _set_release_state(conn, execution_id, job_state="committed", execution_state="succeeded")
         return True
+
+
+def _can_commit_effect(row: sqlite3.Row) -> bool:
+    admitted = row["admitted_epoch"]
+    current = row["current_epoch"]
+    if admitted is None and current is None:
+        return True  # Legacy baseline job.
+    return (admitted is not None and admitted == current and row["revoked_seq"] is None
+            and time() < row["expires_at"])
 
 
 def _acknowledge_release_cancellation(conn: sqlite3.Connection, execution_id: str) -> None:

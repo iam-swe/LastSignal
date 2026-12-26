@@ -2,6 +2,42 @@
 
 Verifiable distributed cancellation across the agentic AI ecosystem.
 
+## Phase 4: revocable execution authority
+
+```bash
+uv sync
+uv run python demo.py --revoke-authority
+```
+
+A protected execution gets a short-lived execution grant and a separate
+root-scoped control credential. The MCP release service checks the grant,
+including its epoch and expiry, before accepting a protected job. The job
+keeps the epoch it was admitted under. Revocation increments the root epoch
+and records its sequence number in SQLite. The same control credential can
+still query status or cancel an existing job.
+
+The worker checks the admitted epoch, revocation, and expiry inside the same
+SQLite write transaction that would create the simulated deployment effect.
+If revocation commits first, the worker records `effect_denied` and the job
+ends as `authority_denied`. If the effect commits first, its existing record
+is preserved. The ledger sequence numbers establish which transaction won.
+[SQLite isolation](https://www.sqlite.org/isolation.html)
+
+The demo stops the controller while a protected release is running and
+withholds cooperative cancellation from that job. It revokes the grant over
+MCP, rejects a delayed submission, and uses the control credential to cancel
+a different queued job under the same root. The test gate then lets the
+running job reach its effect boundary. The report shows
+`effect_committed_after_stop: false` for the revoked release and a commit
+sequence for an unrelated release processed by the same worker.
+
+The supported effect boundary is the simulated SQLite deployment. Protected
+roots use `create_authorized_execution` in `ledger.py`. The Phase 4 server runs
+with `LASTSIGNAL_REQUIRE_AUTHORITY=1`, which requires grants for MCP release
+submission. The Phase 1–3 demos retain their grant-free setup for comparison.
+Credential issuance and database access belong to the trusted local harness.
+Production gateway enforcement and stop verification are later roadmap milestones.
+
 ## Phase 3: distributed cancellation propagation
 
 ```bash
@@ -34,8 +70,7 @@ the cancellation set or is rejected under the stopped branch.
 
 This is cooperative cancellation. If the simulated effect commits before
 delivery reaches the worker, the job remains committed. The A2A fixture
-implements task status and cancellation for the demo. Execution grants and
-independent stop verification are later roadmap milestones.
+implements task status and cancellation for the demo.
 
 ## Phase 2: execution registry and lineage
 
@@ -124,9 +159,9 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 
 ## Files
 
-- `ledger.py`: execution registry, job lifecycle transactions, and effect evidence.
+- `ledger.py`: execution registry, execution grants, job lifecycle transactions, and effect evidence.
 - `cancellation.py`: subtree cancellation dispatch and A2A cancellation client.
-- `mcp_server.py`: ordinary MCP tools for release submission, status, and cancellation.
+- `mcp_server.py`: ordinary MCP tools for release submission, status, cancellation, and revocation.
 - `a2a_fixture.py`: loopback A2A task status and cancellation fixture.
 - `worker.py`: independent mock deployment executor.
 - `demo.py`: scripted agent/controller, deterministic test schedule and assertions.
@@ -138,4 +173,6 @@ uv run python -m unittest discover -s tests
 ```
 
 The tests cover subtree isolation, registration and cancellation races, retries,
-queued and running releases, and effects committed before delivery.
+queued and running releases, and effects committed before delivery. Authority
+tests cover root and credential scope, expiry, reopening a revoked database,
+unavailable authority data, and both orderings of revocation and effect commit.
