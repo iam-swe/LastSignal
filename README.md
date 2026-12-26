@@ -2,6 +2,41 @@
 
 Verifiable distributed cancellation across the agentic AI ecosystem.
 
+## Phase 3: distributed cancellation propagation
+
+```bash
+uv sync
+uv run python demo.py --cancel-tree
+```
+
+The demo stops the local controller while its release job is running. The
+coordinator records cancellation for the selected subtree and calls each
+active execution's cancellation adapter.
+
+| Execution | How cancellation is delivered | What confirms the local state change |
+| --- | --- | --- |
+| Release job | The ordinary MCP `cancel_release` tool | The release worker observes the request at its checkpoint. The service can also cancel a queued job before a worker claims it. |
+| Test agent | A2A v0.3 JSON-RPC `tasks/cancel` over loopback | The fixture cancels its seeded task and returns state `canceled`. |
+| Simulated sandbox | Cancellation of a local Python task | The task exits with cancellation. |
+
+The console shows the delivery response and the registry state separately.
+The release service can respond `cancel_requested` while the job is still
+`running`. Once the worker acknowledges, the job is `cancelled`. The demo then
+checks the simulated effect table and prints `effect_committed_after_stop: false`.
+The already-completed release agent remains `succeeded`.
+
+`cancel_tree` in `cancellation.py` can target a root or a branch. It records
+intent in SQLite before making any calls. Retrying it redelivers to active
+executions, including those whose adapters timed out or were unavailable.
+Each request is recorded once per execution. Registry writes serialize
+descendant registration with the stop request, so registration either enters
+the cancellation set or is rejected under the stopped branch.
+
+This is cooperative cancellation. If the simulated effect commits before
+delivery reaches the worker, the job remains committed. The A2A fixture
+implements task status and cancellation for the demo. Execution grants and
+independent stop verification are later roadmap milestones.
+
 ## Phase 2: execution registry and lineage
 
 ```bash
@@ -77,21 +112,22 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 - The MCP client really calls an ordinary `start_release` tool. It receives a
   normal completed tool response containing a job identifier. This is NOT an
   MCP Tasks extension result or a defect in MCP cancellation.
-- Cancellation is of the scripted local controller waiting after submission,
-  not of the remote job. The worker is independently running.
+- In the Phase 1 and 2 demos, only the scripted controller receives Stop.
+  The independent worker continues the simulated release.
 - SQLite is the test oracle, not a production distributed ledger; we compare
   commit sequence numbers, not wall-clock timestamps. The harness releases a
   deliberate test barrier after cancellation. The temporary database is deleted.
-- Registry transitions record local lifecycle changes. Distributed cancellation
-  propagation and execution authority are later phases. The demo uses scripted
-  agents and a simulated sandbox entry.
+- The demos use scripted agents and a simulated sandbox. Phase 3 runs the
+  sandbox as a local asyncio task and the A2A fixture as a task in the server process.
 - A single worker, a local loopback port and one controlled transaction are
   deliberately chosen to isolate the baseline.
 
 ## Files
 
 - `ledger.py`: execution registry, job lifecycle transactions, and effect evidence.
-- `mcp_server.py`: ordinary MCP tools that accept a parent execution ID.
+- `cancellation.py`: subtree cancellation dispatch and A2A cancellation client.
+- `mcp_server.py`: ordinary MCP tools for release submission, status, and cancellation.
+- `a2a_fixture.py`: loopback A2A task status and cancellation fixture.
 - `worker.py`: independent mock deployment executor.
 - `demo.py`: scripted agent/controller, deterministic test schedule and assertions.
 
@@ -101,4 +137,5 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 uv run python -m unittest discover -s tests
 ```
 
-Phase 3 will use the registered lineage to propagate cancellation to delegated work.
+The tests cover subtree isolation, registration and cancellation races, retries,
+queued and running releases, and effects committed before delivery.

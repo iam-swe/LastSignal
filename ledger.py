@@ -18,6 +18,7 @@ class Execution:
 
 
 RELEASE_JOB_KIND = "mcp_release"
+ACTIVE_STATES = {"queued", "running"}
 TRANSITIONS = {
     "queued": {"running", "cancelled"},
     "running": {"succeeded", "failed", "cancelled"},
@@ -48,6 +49,11 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS effects (
     execution_id TEXT PRIMARY KEY,
     commit_seq INTEGER NOT NULL REFERENCES events(seq)
+);
+CREATE TABLE IF NOT EXISTS cancellation_requests (
+    execution_id TEXT PRIMARY KEY NOT NULL REFERENCES executions(execution_id),
+    request_seq INTEGER NOT NULL REFERENCES events(seq),
+    release_delivery_seq INTEGER REFERENCES events(seq)
 );
 """
 
@@ -88,6 +94,21 @@ def _insert_execution(
         ).fetchone()
         if parent is None:
             raise ValueError(f"Unknown parent execution: {parent_id}")
+        stopped_ancestor = conn.execute(
+            """
+            WITH RECURSIVE ancestors(execution_id, parent_id) AS (
+                SELECT execution_id, parent_id FROM executions WHERE execution_id = ?
+                UNION ALL
+                SELECT parent.execution_id, parent.parent_id
+                FROM executions AS parent JOIN ancestors ON parent.execution_id = ancestors.parent_id
+            )
+            SELECT 1 FROM ancestors JOIN cancellation_requests USING (execution_id)
+            LIMIT 1
+            """,
+            (parent_id,),
+        ).fetchone()
+        if stopped_ancestor is not None:
+            raise ValueError(f"Cancellation requested in ancestry of execution: {parent_id}")
         root_id = parent["root_id"]
 
     execution = Execution(execution_id, parent_id, root_id, kind, "queued")
@@ -109,6 +130,7 @@ def create_execution(
     if kind == RELEASE_JOB_KIND:
         raise ValueError("Register release jobs with create_job")
     with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         return _insert_execution(conn, str(uuid4()), parent_id, kind)
 
 
@@ -123,21 +145,51 @@ def get_execution(db: str | Path, execution_id: str) -> Execution | None:
 def descendants(db: str | Path, execution_id: str) -> list[Execution]:
     """Read the subtree below an execution, with parents before children."""
     with closing(connect(db)) as conn:
-        rows = conn.execute(
-            """
-            WITH RECURSIVE subtree(execution_id, depth) AS (
-                SELECT execution_id, 1 FROM executions WHERE parent_id = ?
-                UNION ALL
-                SELECT child.execution_id, subtree.depth + 1
-                FROM executions AS child JOIN subtree ON child.parent_id = subtree.execution_id
-            )
-            SELECT executions.*
-            FROM subtree JOIN executions USING (execution_id)
-            ORDER BY subtree.depth, executions.execution_id
-            """,
-            (execution_id,),
+        return _subtree(conn, execution_id)[1:]
+
+
+def _subtree(conn: sqlite3.Connection, execution_id: str) -> list[Execution]:
+    rows = conn.execute(
+        """
+        WITH RECURSIVE subtree(execution_id, depth) AS (
+            SELECT execution_id, 0 FROM executions WHERE execution_id = ?
+            UNION ALL
+            SELECT child.execution_id, subtree.depth + 1
+            FROM executions AS child JOIN subtree ON child.parent_id = subtree.execution_id
         )
-        return [Execution(**row) for row in rows]
+        SELECT executions.*
+        FROM subtree JOIN executions USING (execution_id)
+        ORDER BY subtree.depth, executions.execution_id
+        """,
+        (execution_id,),
+    )
+    return [Execution(**row) for row in rows]
+
+
+def request_cancellation(db: str | Path, execution_id: str) -> list[Execution]:
+    """Persist subtree cancellation and return executions still eligible for delivery."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        subtree = _subtree(conn, execution_id)
+        if not subtree:
+            raise ValueError(f"Unknown execution: {execution_id}")
+        _request_cancellation(conn, execution_id)
+        active = [entry for entry in subtree if entry.state in ACTIVE_STATES]
+        for entry in active:
+            _request_cancellation(conn, entry.execution_id)
+        return active
+
+
+def _request_cancellation(conn: sqlite3.Connection, execution_id: str) -> None:
+    existing = conn.execute(
+        "SELECT 1 FROM cancellation_requests WHERE execution_id = ?", (execution_id,)
+    ).fetchone()
+    if existing is None:
+        seq = record(conn, execution_id, "cancel_requested")
+        conn.execute(
+            "INSERT INTO cancellation_requests (execution_id, request_seq) VALUES (?, ?)",
+            (execution_id, seq),
+        )
 
 
 def transition_execution(db: str | Path, execution_id: str, state: str) -> None:
@@ -159,6 +211,10 @@ def transition_execution(db: str | Path, execution_id: str, state: str) -> None:
         conn.execute(
             "UPDATE executions SET state = ? WHERE execution_id = ?", (state, execution_id)
         )
+        if state == "cancelled" and conn.execute(
+            "SELECT 1 FROM cancellation_requests WHERE execution_id = ?", (execution_id,)
+        ).fetchone():
+            record(conn, execution_id, "cancellation_acknowledged")
 
 
 def record(conn: sqlite3.Connection, execution_id: str, kind: str) -> int:
@@ -171,12 +227,43 @@ def record(conn: sqlite3.Connection, execution_id: str, kind: str) -> int:
 
 def create_job(db: str | Path, execution_id: str, *, parent_id: str | None = None) -> None:
     with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         _insert_execution(conn, execution_id, parent_id, RELEASE_JOB_KIND)
         conn.execute(
             "INSERT INTO jobs(execution_id, state) VALUES (?, 'queued')",
             (execution_id,),
         )
         record(conn, execution_id, "job_accepted")
+
+
+def cancel_release_job(db: str | Path, execution_id: str) -> str:
+    """Deliver cancellation to the release service and return its current outcome."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute(
+            """
+            SELECT jobs.state, cancellation_requests.release_delivery_seq
+            FROM jobs LEFT JOIN cancellation_requests USING (execution_id)
+            WHERE jobs.execution_id = ?
+            """,
+            (execution_id,),
+        ).fetchone()
+        if job is None:
+            raise ValueError(f"Unknown release job: {execution_id}")
+        if job["state"] not in ACTIVE_STATES:
+            return job["state"]
+
+        _request_cancellation(conn, execution_id)
+        if job["release_delivery_seq"] is None:
+            seq = record(conn, execution_id, "release_cancel_delivered")
+            conn.execute(
+                "UPDATE cancellation_requests SET release_delivery_seq = ? WHERE execution_id = ?",
+                (seq, execution_id),
+            )
+        if job["state"] == "queued":
+            _acknowledge_release_cancellation(conn, execution_id)
+            return "cancelled"
+        return "cancel_requested"
 
 
 def claim_job(db: str | Path) -> str | None:
@@ -194,14 +281,23 @@ def claim_job(db: str | Path) -> str | None:
 
 
 def commit_released_job(db: str | Path, execution_id: str) -> bool:
+    """Run the worker checkpoint and return whether the job has settled."""
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT state, gate_open FROM jobs WHERE execution_id = ?", (execution_id,)
+            """
+            SELECT jobs.state, jobs.gate_open, cancellation_requests.release_delivery_seq
+            FROM jobs LEFT JOIN cancellation_requests USING (execution_id)
+            WHERE jobs.execution_id = ?
+            """,
+            (execution_id,),
         ).fetchone()
         if row is None or row["state"] == "queued":
             raise ValueError(f"Release job has not been claimed: {execution_id}")
-        if row["state"] == "committed":
+        if row["state"] in {"committed", "cancelled"}:
+            return True
+        if row["release_delivery_seq"] is not None:
+            _acknowledge_release_cancellation(conn, execution_id)
             return True
         if not row["gate_open"]:
             return False
@@ -211,6 +307,11 @@ def commit_released_job(db: str | Path, execution_id: str) -> bool:
         )
         _set_release_state(conn, execution_id, job_state="committed", execution_state="succeeded")
         return True
+
+
+def _acknowledge_release_cancellation(conn: sqlite3.Connection, execution_id: str) -> None:
+    _set_release_state(conn, execution_id, job_state="cancelled", execution_state="cancelled")
+    record(conn, execution_id, "cancellation_acknowledged")
 
 
 def _set_release_state(
