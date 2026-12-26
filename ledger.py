@@ -179,6 +179,17 @@ def _check_execution_grant(
         raise AuthorityDenied("Valid execution grant required")
 
 
+def check_release_grant(db: str | Path, parent_id: str, grant: ExecutionGrant) -> None:
+    """Check gateway admission. Job creation repeats the check in its write transaction."""
+    with closing(connect(db)) as conn:
+        parent = conn.execute(
+            "SELECT root_id FROM executions WHERE execution_id = ?", (parent_id,)
+        ).fetchone()
+        if parent is None:
+            raise AuthorityDenied("Valid execution grant required")
+        _check_execution_grant(conn, parent["root_id"], grant)
+
+
 def _insert_execution(
     conn: sqlite3.Connection,
     execution_id: str,

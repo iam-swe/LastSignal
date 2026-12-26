@@ -10,7 +10,7 @@ from starlette.routing import Mount, Route
 from a2a_fixture import A2AFixture
 from ledger import (
     AuthorityDenied, ExecutionGrant, cancel_release_job, create_job, get_release_job_status,
-    init_db, revoke_authority,
+    get_state, init_db, revoke_authority,
 )
 
 DB = os.environ["LASTSIGNAL_DB"]
@@ -58,6 +58,13 @@ def revoke_execution(root_execution_id: str, control_token: str) -> dict[str, st
     """Revoke a protected root's execution grant using its separate control credential."""
     revocation = revoke_authority(DB, root_execution_id, control_token=control_token)
     return {"root_id": root_execution_id, "epoch": revocation.epoch, "revoked_seq": revocation.seq}
+
+
+if review_release_id := os.environ.get("LASTSIGNAL_AAIF_REVIEW_ID"):
+    @mcp.tool()
+    def review_release() -> dict[str, str]:
+        """Read the status of the synthetic release selected by the Phase 6 harness."""
+        return {"execution_id": review_release_id, "state": get_state(DB, review_release_id) or "unknown"}
 
 
 def run_with_a2a(execution_id: str) -> None:
