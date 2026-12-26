@@ -6,7 +6,11 @@ import shutil
 import subprocess
 
 
-TOOLS = Path(__file__).resolve().parents[1] / ".aaif-tools"
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+TOOLS = (
+    SOURCE_ROOT / ".aaif-tools" if (SOURCE_ROOT / "pyproject.toml").is_file()
+    else Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "lastsignal"
+)
 
 
 class SetupError(RuntimeError):
@@ -17,14 +21,14 @@ def executable(name: str, override: str) -> str:
     override_path = os.environ.get(override)
     if override_path is not None:
         if path := shutil.which(override_path):
-            return path
+            return os.path.abspath(path)
         raise SetupError(f"{override} must point to an executable {name}")
 
     directory = TOOLS / "opensandbox" if name == "opensandbox-server" else TOOLS
     if path := shutil.which(str(directory / "bin" / name)):
         return path
     if path := shutil.which(name):
-        return path
+        return os.path.abspath(path)
     raise SetupError(f"Install {name} on PATH or set {override} to its executable path")
 
 

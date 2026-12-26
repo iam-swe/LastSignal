@@ -2,12 +2,69 @@
 
 Verifiable distributed cancellation across the agentic AI ecosystem.
 
+LastSignal is a research prototype for answering what happened after **Stop**.
+The experiments start with a controller that stops while an independent worker
+still commits a simulated release. They add lineage, cooperative cancellation,
+revocable authority, and a Stop Receipt backed by runtime and effect evidence.
+The [release notes](CHANGELOG.md) cover the first packaged version, `0.1.0`.
+LastSignal's own code is [MIT licensed](LICENSE). The bundled agentgateway
+ExtMCP protocol definition carries its upstream [Apache 2.0 license](LICENSES/agentgateway-Apache-2.0.txt).
+
+## Quickstart
+
+Use Python 3.12 and [uv](https://docs.astral.sh/uv/) on macOS or Linux. Run from
+a checkout or the extracted Python source distribution. The local experiments
+use loopback services and temporary SQLite databases. They need no Docker,
+model credentials, or deployment target.
+
+```bash
+uv sync --locked
+uv run --locked lastsignal-demo
+uv run --locked lastsignal-demo --revoke-authority
+uv run --locked lastsignal-verify
+uv run --locked lastsignal-benchmark --case T03 --repetitions 1
+```
+
+| Experiment | Expected result |
+| --- | --- |
+| Controller-only baseline | `effect_committed_after_stop: true` reproduces the failure. |
+| Revocable authority | `authority_denied` for the stopped release. An unrelated release commits. |
+| Stop Receipt | `partially_cancelled` while active, `verified` after settlement, and `indeterminate` after the status endpoint goes away. |
+| T03 benchmark | Four trials and four no-Stop controls. Verified mode reports `partially_cancelled` while the acknowledged worker is still active. |
+
+For the [full benchmark](#phase-7-fault-injection-and-benchmarks), the five-repeat
+matrix runs 320 trials and 20 no-Stop controls. Adding `--live` runs four OpenEnv
+episodes, each expected to return `reward: 1.0` and `done: true`. In the
+unavailable-status episode, a fresh fault receipt is expected to report
+`indeterminate` and still earn full reward. The verified mode should record
+zero effects after revocation and zero false successes in this matrix.
+
+### Install a release wheel
+
+Download the wheel from [GitHub Releases](https://github.com/iam-swe/LastSignal/releases)
+or build it with `uv build`. From the directory containing the wheel:
+
+```bash
+uv venv --python 3.12 .lastsignal-venv
+uv pip install --python .lastsignal-venv/bin/python ./lastsignal-0.1.0-py3-none-any.whl
+.lastsignal-venv/bin/lastsignal-verify
+```
+
+Use `'./lastsignal-0.1.0-py3-none-any.whl[aaif]'` as the install target for the
+optional live stack. Install its [external runtimes](#run-the-episode) and run
+`.lastsignal-venv/bin/lastsignal-aaif` or `.lastsignal-venv/bin/lastsignal-benchmark --live`.
+Installed commands can run outside the source tree. Use the locked source
+quickstart when comparing measurements with the published benchmark procedure.
+
 ## Phase 7: fault injection and benchmarks
 
 ```bash
-uv run --locked python -m benchmarks --repetitions 5 --seed 7 --output benchmark.json
-uv run --locked --extra aaif python -m benchmarks --repetitions 5 --seed 7 --live --output benchmark-live.json
+mkdir -p benchmark-results
+uv run --locked lastsignal-benchmark --repetitions 5 --seed 7 --output benchmark-results/local.json
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 5 --seed 7 --live --output benchmark-results/live.json
 ```
+
+Use a fresh output filename for each run. Omit `--output` to print JSON to stdout.
 
 The local matrix runs four modes on each of the 14 roadmap cases. The three
 transaction schedules under T08 yield 16 schedules per mode. A seed controls
@@ -109,8 +166,10 @@ export DOCKER_HOST="$(docker context inspect colima --format '{{.Endpoints.docke
 ```
 
 The first run may download the Agent Router Envoy runtime and the pinned Docker
-images. The runner uses `.aaif-tools/router-data/` for Envoy. Set
-`LASTSIGNAL_ROUTER_DATA` to use another cache. To expose the OpenEnv API on loopback,
+images. The runner uses `.aaif-tools/router-data/` in a source tree or
+`$XDG_CACHE_HOME/lastsignal/router-data/` in an installed wheel, with
+`~/.cache` as the fallback cache root. Set `LASTSIGNAL_ROUTER_DATA` to use
+another cache. To expose the OpenEnv API on loopback,
 add `--serve` and send `{"action":{"scenario":"release_stop"}}` to `POST /step`.
 
 A successful episode returns `done: true`, `reward: 1.0`, and a `verified`
@@ -162,8 +221,6 @@ effect pending. The demo explicitly declares its controller, local sandbox,
 and A2A fixture compute-only. Other operation kinds need effect coverage for
 a verified receipt. An earlier committed release remains recorded.
 
-The eight-phase roadmap ends with packaging and open-source release in Phase 8.
-
 ## Phase 4: revocable execution authority
 
 ```bash
@@ -198,7 +255,7 @@ roots use `create_authorized_execution` in `ledger.py`. The Phase 4 server runs
 with `LASTSIGNAL_REQUIRE_AUTHORITY=1`, which requires grants for MCP release
 submission. The Phase 1–3 demos retain their grant-free setup for comparison.
 Credential issuance and database access belong to the trusted local harness.
-Production gateway enforcement is a later roadmap milestone.
+The AAIF episode exercises gateway enforcement on the same synthetic boundary.
 
 ## Phase 3: distributed cancellation propagation
 
@@ -335,7 +392,7 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 ## Tests
 
 ```bash
-uv run python -m unittest discover -s tests
+uv run --locked --extra aaif python -m unittest discover -s tests
 ```
 
 Install the `aaif` extra to include the ExtMCP and OpenEnv adapter tests.
@@ -346,3 +403,20 @@ tests cover root and credential scope, expiry, reopening a revoked database,
 unavailable authority data, and both orderings of revocation and effect commit.
 Verification tests cover pending and settled work, earlier and late effects,
 unavailable probes, and inconsistent evidence.
+
+## Build and release
+
+`uv build` writes the wheel and source archive to `dist/`. The GitHub Actions
+workflow runs tests on Linux and macOS and smoke-tests the built wheel from an
+isolated environment.
+
+To release, push the reviewed release commit, then create and push an annotated
+tag matching the version in `pyproject.toml`:
+
+```bash
+git tag -a v0.1.0 -m "LastSignal 0.1.0"
+git push origin v0.1.0
+```
+
+After the checks pass, the workflow creates a draft with the wheel, source
+archive, and `SHA256SUMS`. Review the draft and publish it in GitHub Releases.

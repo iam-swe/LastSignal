@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 import os
 import secrets
+import shutil
 import socket
 from string import Template
 import subprocess
@@ -33,6 +34,7 @@ from aaif_integration.prerequisites import TOOLS, executable, sandbox_environmen
 
 
 CONFIG = Path(__file__).resolve().parent
+REVIEW_FILES = (Path("AGENTS.md"), Path(".goose/skills/lastsignal-release-review/SKILL.md"))
 LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"]
 
 
@@ -54,6 +56,17 @@ def configure(directory: Path, name: str, **values) -> Path:
     return path
 
 
+def prepare_review_workspace(directory: Path) -> Path:
+    bundled = CONFIG / "review_workspace"
+    source = bundled if bundled.is_dir() else ROOT
+    workspace = directory / "review-workspace"
+    for name in REVIEW_FILES:
+        destination = workspace / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, destination)
+    return workspace
+
+
 @asynccontextmanager
 async def serve(app, listener: socket.socket):
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
@@ -69,10 +82,10 @@ async def serve(app, listener: socket.socket):
         await task
 
 
-async def launch(stack, directory: Path, name: str, command: list[str], *, env=None, port=None):
+async def launch(stack, directory: Path, name: str, command: list[str], *, env=None, port=None, cwd=None):
     log_path = directory / f"{name}.log"
     log = stack.enter_context(log_path.open("w+"))
-    process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log)
+    process = subprocess.Popen(command, cwd=cwd or directory, env=env, stdout=log, stderr=log)
     stack.callback(stop_process, process)
     if port is not None:
         try:
@@ -107,6 +120,7 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
 
     async with AsyncExitStack() as stack:
         directory = Path(stack.enter_context(TemporaryDirectory(prefix="lastsignal-aaif-")))
+        review_workspace = prepare_review_workspace(directory)
         db = directory / "evidence.sqlite"
         init_db(db)
         authority = create_authorized_execution(db, ttl_seconds=600)
@@ -169,7 +183,7 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
             directory, "agent-router.yaml", router_port=router_port, primary_port=primary_port,
             fallback_port=fallback_port,
         )
-        data_home = os.environ.get("LASTSIGNAL_ROUTER_DATA", str(TOOLS / "router-data"))
+        data_home = Path(os.environ.get("LASTSIGNAL_ROUTER_DATA", TOOLS / "router-data")).expanduser().absolute()
         await launch(stack, directory, "agent-router", [
             router_binary, f"--config-home={directory / 'router-config'}", f"--data-home={data_home}",
             f"--state-home={directory / 'router-state'}", f"--runtime-dir={directory / 'router-run'}",
@@ -213,7 +227,7 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
                 "--no-session", "--max-turns", "8", "--no-profile",
                 "--with-streamable-http-extension", review_url,
                 "-t", "Use the lastsignal-release-review skill to review the synthetic release.",
-            ], env=goose_env)
+            ], env=goose_env, cwd=review_workspace)
             await eventually(lambda: goose_process.poll() is not None, timeout=90)
             if goose_process.returncode or not (
                 providers.reviewed_release and providers.project_context_seen and providers.skill_context_seen

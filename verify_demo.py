@@ -1,5 +1,6 @@
 """Exercise a Stop Receipt against local tasks, A2A status, and release effects."""
 
+import argparse
 import asyncio
 from dataclasses import asdict
 import json
@@ -134,5 +135,10 @@ async def main() -> None:
                 stop_process(server)
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    argparse.ArgumentParser(description=__doc__).parse_args()
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    cli()
