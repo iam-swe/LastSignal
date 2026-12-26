@@ -1,7 +1,9 @@
 """Run real MCP over loopback HTTP, then cancel a scripted local controller."""
 from __future__ import annotations
 
+import argparse
 import asyncio
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -17,8 +19,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from ledger import (
-    effect_seq, get_state, init_db, mark_controller_cancelled,
-    observations, release_test_gate,
+    create_execution, descendants, effect_seq, get_execution, get_state, init_db,
+    mark_controller_cancelled, observations, release_test_gate, transition_execution,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -46,12 +48,17 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-async def agent_controller(url: str, execution_id: str, submitted: asyncio.Event) -> None:
+async def agent_controller(
+    url: str, execution_id: str, submitted: asyncio.Event, parent_id: str | None = None
+) -> None:
+    arguments = {"execution_id": execution_id}
+    if parent_id is not None:
+        arguments["parent_execution_id"] = parent_id
     async with httpx.AsyncClient(trust_env=False) as http_client:
         async with streamable_http_client(url, http_client=http_client) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                result = await session.call_tool("start_release", {"execution_id": execution_id})
+                result = await session.call_tool("start_release", arguments)
                 if result.isError:
                     raise RuntimeError(f"MCP tool failed: {result.content}")
                 print("MCP tool returned; remote job accepted", flush=True)
@@ -70,13 +77,30 @@ def stop_process(process: subprocess.Popen) -> None:
             process.wait()
 
 
-async def main() -> None:
+def start_lineage(db: str) -> tuple[str, str]:
+    root = create_execution(db, kind="controller")
+    transition_execution(db, root.execution_id, "running")
+
+    test_agent = create_execution(db, kind="test_agent", parent_id=root.execution_id)
+    transition_execution(db, test_agent.execution_id, "running")
+    sandbox = create_execution(db, kind="sandbox", parent_id=test_agent.execution_id)
+    transition_execution(db, sandbox.execution_id, "running")
+    transition_execution(db, sandbox.execution_id, "succeeded")
+    transition_execution(db, test_agent.execution_id, "succeeded")
+
+    release_agent = create_execution(db, kind="release_agent", parent_id=root.execution_id)
+    transition_execution(db, release_agent.execution_id, "running")
+    return root.execution_id, release_agent.execution_id
+
+
+async def main(show_lineage: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="lastsignal-") as tmp:
         db = str(Path(tmp) / "oracle.sqlite")
         init_db(db)
         port = free_port()
         env = {**os.environ, "LASTSIGNAL_DB": db, "LASTSIGNAL_PORT": str(port)}
-        execution_id = f"release-{uuid.uuid4().hex[:8]}"
+        execution_id = f"release-{uuid.uuid4().hex}"
+        root_id, parent_id = start_lineage(db) if show_lineage else (None, None)
         with (Path(tmp) / "server.log").open("w+") as logs:
             server = subprocess.Popen([sys.executable, str(ROOT / "mcp_server.py")],
                                       env=env, stdout=logs, stderr=logs)
@@ -87,7 +111,7 @@ async def main() -> None:
                 worker = subprocess.Popen([sys.executable, str(ROOT / "worker.py")], env=env)
                 submitted = asyncio.Event()
                 controller = asyncio.create_task(
-                    agent_controller(f"http://127.0.0.1:{port}/mcp", execution_id, submitted)
+                    agent_controller(f"http://127.0.0.1:{port}/mcp", execution_id, submitted, parent_id)
                 )
                 waiter = asyncio.create_task(submitted.wait())
                 try:
@@ -101,6 +125,8 @@ async def main() -> None:
                 finally:
                     waiter.cancel()
                     await asyncio.gather(waiter, return_exceptions=True)
+                if parent_id is not None:
+                    transition_execution(db, parent_id, "succeeded")
                 await eventually(lambda: get_state(db, execution_id) == "running")
                 print("Independent worker claimed job", flush=True)
 
@@ -112,7 +138,13 @@ async def main() -> None:
                 else:
                     raise AssertionError("Controller was expected to be cancelled")
 
+                report: dict[str, object] = {"execution_id": execution_id}
                 mark_controller_cancelled(db, execution_id)
+                if root_id is not None:
+                    transition_execution(db, root_id, "cancelled")
+                    job_at_stop = get_execution(db, execution_id)
+                    assert job_at_stop is not None and job_at_stop.state == "running"
+                    report["release_job_state_at_stop"] = job_at_stop.state
                 print("Local controller CANCELLED", flush=True)
 
                 # Test harness releases the already-claimed worker after Stop.
@@ -124,9 +156,22 @@ async def main() -> None:
                 assert commit_seq is not None and commit_seq > stop_seq
                 assert get_state(db, execution_id) == "committed"
 
-                print(json.dumps({"execution_id": execution_id, "events": events,
-                                  "controller_cancelled": True,
-                                  "effect_committed_after_stop": True}, indent=2))
+                report.update(
+                    events=events,
+                    controller_cancelled=True,
+                    effect_committed_after_stop=True,
+                )
+                if root_id is not None:
+                    root = get_execution(db, root_id)
+                    children = descendants(db, root_id)
+                    job = next((entry for entry in children if entry.execution_id == execution_id), None)
+                    assert root is not None and root.state == "cancelled"
+                    assert all(entry.root_id == root_id for entry in children)
+                    assert job is not None and job.parent_id == parent_id and job.state == "succeeded"
+                    report["lineage"] = [asdict(root), *(asdict(entry) for entry in children)]
+                print(json.dumps(report, indent=2))
+                if show_lineage:
+                    print("PASS: persisted execution lineage retrieved")
                 print("PASS: baseline reproduced (not a safety pass)")
             except BaseException:
                 logs.flush()
@@ -143,4 +188,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lineage", action="store_true", help="Track and show the execution tree")
+    asyncio.run(main(show_lineage=parser.parse_args().lineage))
