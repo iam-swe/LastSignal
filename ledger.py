@@ -64,6 +64,10 @@ class AuthorityDenied(ValueError):
     """An operation lacks valid authority for its execution."""
 
 
+class DelegationCancelled(ValueError):
+    """An ancestor has already requested cancellation."""
+
+
 RELEASE_JOB_KIND = "mcp_release"
 ACTIVE_STATES = {"queued", "running"}
 TRANSITIONS = {
@@ -220,7 +224,7 @@ def _insert_execution(
             (parent_id,),
         ).fetchone()
         if stopped_ancestor is not None:
-            raise ValueError(f"Cancellation requested in ancestry of execution: {parent_id}")
+            raise DelegationCancelled(f"Cancellation requested in ancestry of execution: {parent_id}")
     elif grant is not None:
         raise AuthorityDenied("Execution grant requires a registered parent")
 
