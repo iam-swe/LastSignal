@@ -1,4 +1,4 @@
-"""Independent local worker, intentionally unaware of controller cancellation."""
+"""Independent local worker with a cooperative release checkpoint."""
 import os
 import time
 
@@ -10,6 +10,6 @@ DB = os.environ["LASTSIGNAL_DB"]
 if __name__ == "__main__":
     while (job := claim_job(DB)) is None:
         time.sleep(0.02)
-    # The harness releases this gate after stopping the controller.
+    # Wait for either the test gate or a delivered cancellation request.
     while not commit_released_job(DB, job):
         time.sleep(0.02)
