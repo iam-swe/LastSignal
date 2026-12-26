@@ -409,7 +409,7 @@ async def main(
                 stop_process(server)
 
 
-if __name__ == "__main__":
+def cli() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--lineage", action="store_true", help="Track and show the execution tree")
@@ -419,3 +419,7 @@ if __name__ == "__main__":
     asyncio.run(main(
         show_lineage=args.lineage, propagate_cancel=args.cancel_tree, revoke_execution=args.revoke_authority
     ))
+
+
+if __name__ == "__main__":
+    cli()
