@@ -103,6 +103,20 @@ async def agent_controller(
         await asyncio.Future()
 
 
+async def wait_for_submission(controller: asyncio.Task, submitted: asyncio.Event) -> None:
+    waiter = asyncio.create_task(submitted.wait())
+    try:
+        done, _ = await asyncio.wait({waiter, controller}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        if controller in done:
+            await controller
+            raise RuntimeError("Controller exited before submission")
+        if waiter not in done:
+            raise TimeoutError("Timed out waiting for MCP submission")
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
 def stop_process(process: subprocess.Popen) -> None:
     if process.poll() is None:
         process.terminate()
@@ -132,10 +146,11 @@ def start_lineage(db: str, *, keep_test_running: bool) -> Lineage:
 
 
 async def propagate_stop(
-    db: str, base_url: str, lineage: Lineage, sandbox_task: asyncio.Task
+    db: str, base_url: str, root_id: str, sandbox_id: str, sandbox_task: asyncio.Task, *,
+    deliver_to_release: bool = True,
 ) -> list[dict[str, str]]:
     async def stop_sandbox(execution: Execution) -> str:
-        if execution.execution_id != lineage.sandbox_id:
+        if execution.execution_id != sandbox_id:
             raise RuntimeError("No local task handle for this execution")
         sandbox_task.cancel()
         await asyncio.gather(sandbox_task, return_exceptions=True)
@@ -161,11 +176,13 @@ async def propagate_stop(
         async def stop_test_agent(execution: Execution) -> str:
             return await cancel_a2a_task(db, execution, http_client, f"{base_url}/a2a")
 
-        return await cancel_tree(db, lineage.root_id, {
+        adapters = {
             "sandbox": stop_sandbox,
             "test_agent": stop_test_agent,
-            "mcp_release": stop_release,
-        })
+        }
+        if deliver_to_release:
+            adapters["mcp_release"] = stop_release
+        return await cancel_tree(db, root_id, adapters)
 
 
 async def queue_authority_comparison(
@@ -287,18 +304,7 @@ async def main(
                 controller = asyncio.create_task(
                     agent_controller(url, execution_id, submitted, parent_id, protected.grant if protected else None)
                 )
-                waiter = asyncio.create_task(submitted.wait())
-                try:
-                    done, _ = await asyncio.wait({waiter, controller}, timeout=10,
-                                                 return_when=asyncio.FIRST_COMPLETED)
-                    if controller in done:
-                        await controller
-                        raise RuntimeError("Controller exited before submission")
-                    if waiter not in done:
-                        raise TimeoutError("Timed out waiting for MCP submission")
-                finally:
-                    waiter.cancel()
-                    await asyncio.gather(waiter, return_exceptions=True)
+                await wait_for_submission(controller, submitted)
                 if lineage is not None:
                     transition_execution(db, lineage.release_agent_id, "succeeded")
                 await eventually(lambda: get_state(db, execution_id) == "running")
@@ -331,7 +337,9 @@ async def main(
 
                 if propagate_cancel:
                     assert lineage is not None and sandbox_task is not None
-                    deliveries = await propagate_stop(db, base_url, lineage, sandbox_task)
+                    deliveries = await propagate_stop(
+                        db, base_url, lineage.root_id, lineage.sandbox_id, sandbox_task
+                    )
                     assert {result["kind"] for result in deliveries} == {"sandbox", "mcp_release", "test_agent"}
                     assert all(result["delivery"] == "responded" for result in deliveries), deliveries
                     report["cancellation_delivery"] = deliveries
