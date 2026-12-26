@@ -1,0 +1,319 @@
+"""Run the ten AAIF integrations against one protected synthetic release."""
+
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+import os
+import secrets
+import socket
+from string import Template
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import httpx
+import uvicorn
+from opensandbox.config import ConnectionConfig
+
+from cancellation import cancel_a2a_task, cancel_tree
+from demo import ROOT, eventually, free_port, mcp_session, port_open, release_arguments, stop_process, tool_output
+from ledger import (
+    create_authorized_execution, create_execution, effect_seq, get_execution, get_state, init_db,
+    mark_controller_cancelled, release_test_gate, transition_execution,
+)
+from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
+from aaif_integration.delegation import SandboxTestAgent, delegate_test
+from aaif_integration.gateway import start_policy
+from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
+from aaif_integration.prerequisites import TOOLS, executable, sandbox_environment
+
+
+CONFIG = Path(__file__).resolve().parent
+
+
+def new_listener() -> socket.socket:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    return listener
+
+
+def local_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+def configure(directory: Path, name: str, **values) -> Path:
+    path = directory / name
+    path.write_text(Template((CONFIG / name).read_text()).substitute(values))
+    path.chmod(0o600)
+    return path
+
+
+@asynccontextmanager
+async def serve(app, listener: socket.socket):
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
+    task = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        await eventually(lambda: server.started or task.done())
+        if task.done():
+            await task
+            raise RuntimeError("A local protocol listener failed to start")
+        yield
+    finally:
+        server.should_exit = True
+        await task
+
+
+async def launch(stack, directory: Path, name: str, command: list[str], *, env=None, port=None):
+    log_path = directory / f"{name}.log"
+    log = stack.enter_context(log_path.open("w+"))
+    process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log)
+    stack.callback(stop_process, process)
+    if port is not None:
+        try:
+            await eventually(lambda: process.poll() is not None or port_open(port), timeout=120)
+        except TimeoutError:
+            raise RuntimeError(f"{name} was not ready: {log_path.read_text()[-3000:]}") from None
+        if process.poll() is not None:
+            raise RuntimeError(f"{name} exited: {log_path.read_text()[-3000:]}")
+    return process
+
+
+async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> None:
+    waiter = asyncio.create_task(started.wait())
+    try:
+        done, _ = await asyncio.wait({stream_task, waiter}, timeout=45, return_when=asyncio.FIRST_COMPLETED)
+        if stream_task in done:
+            await stream_task
+            raise RuntimeError("The model stream completed before Stop")
+        if waiter not in done:
+            raise TimeoutError("The routed Responses stream did not start")
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+async def run_scenario() -> dict:
+    gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
+    router_binary = executable("aigw", "LASTSIGNAL_AGENT_ROUTER")
+    goose_binary = executable("goose", "LASTSIGNAL_GOOSE")
+    sandbox_binary = executable("opensandbox-server", "LASTSIGNAL_OPENSANDBOX_SERVER")
+    sandbox_env = sandbox_environment()
+
+    async with AsyncExitStack() as stack:
+        directory = Path(stack.enter_context(TemporaryDirectory(prefix="lastsignal-aaif-")))
+        db = directory / "evidence.sqlite"
+        init_db(db)
+        authority = create_authorized_execution(db, ttl_seconds=600)
+        unrelated = create_authorized_execution(db, ttl_seconds=600)
+        root_id = authority.execution.execution_id
+        transition_execution(db, root_id, "running")
+        agent = create_execution(db, kind="test_agent", parent_id=root_id, grant=authority.grant)
+        sandbox = create_execution(db, kind="sandbox", parent_id=agent.execution_id, grant=authority.grant)
+        model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
+        cancel_model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
+        goose = create_execution(db, kind="goose_review", parent_id=root_id, grant=authority.grant)
+        running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
+
+        local = {name: stack.enter_context(new_listener()) for name in ("primary", "fallback", "a2a")}
+        primary_port, fallback_port, a2a_port = (local[name].getsockname()[1] for name in local)
+        mcp_port, gateway_port, router_port, sandbox_port, admin_port = (free_port() for _ in range(5))
+        sandbox_key = secrets.token_urlsafe(24)
+        sandbox_config = configure(
+            directory, "opensandbox.toml", sandbox_port=sandbox_port, sandbox_key=sandbox_key,
+            sandbox_db=directory / "sandbox.sqlite",
+        )
+        await launch(stack, directory, "opensandbox", [sandbox_binary, "--config", str(sandbox_config)],
+                     env=sandbox_env, port=sandbox_port)
+
+        providers = ModelProviders(late_id)
+        await stack.enter_async_context(serve(providers.primary, local["primary"]))
+        await stack.enter_async_context(serve(providers.fallback, local["fallback"]))
+        a2a_base = local_url(a2a_port)
+        a2a_url = f"{a2a_base}/a2a"
+        test_agent = SandboxTestAgent(db, agent.execution_id, sandbox.execution_id, ConnectionConfig(
+            domain=f"127.0.0.1:{sandbox_port}", api_key=sandbox_key, use_server_proxy=True, disable_metrics=True,
+        ))
+        await stack.enter_async_context(serve(test_agent.app(a2a_url), local["a2a"]))
+
+        stack.push_async_callback(test_agent.close)
+
+        mcp_env = {
+            **os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_PORT": str(mcp_port),
+            "LASTSIGNAL_REQUIRE_AUTHORITY": "1", "LASTSIGNAL_AAIF_REVIEW_ID": running_id,
+        }
+        mcp_env.pop("LASTSIGNAL_A2A_EXECUTION", None)
+        await launch(stack, directory, "mcp", [sys.executable, str(ROOT / "mcp_server.py")],
+                     env=mcp_env, port=mcp_port)
+        worker = await launch(stack, directory, "worker", [sys.executable, str(ROOT / "worker.py"), "--jobs", "2"],
+                              env=mcp_env)
+        grpc_server, policy_port, policy = await start_policy(db)
+        stack.push_async_callback(grpc_server.stop, 0)
+        route_token = secrets.token_hex(16)
+        gateway_config = configure(
+            directory, "agentgateway.yaml", gateway_port=gateway_port, policy_port=policy_port,
+            mcp_port=mcp_port, route_token=route_token,
+        )
+        await launch(stack, directory, "agentgateway", [gateway_binary, "-f", str(gateway_config)],
+                     port=gateway_port)
+        mcp_url = f"{local_url(gateway_port)}/mcp-{route_token}"
+        review_url = f"{local_url(gateway_port)}/review-{route_token}"
+
+        router_config = configure(
+            directory, "agent-router.yaml", router_port=router_port, primary_port=primary_port,
+            fallback_port=fallback_port,
+        )
+        data_home = os.environ.get("LASTSIGNAL_ROUTER_DATA", str(TOOLS / "router-data"))
+        await launch(stack, directory, "agent-router", [
+            router_binary, f"--config-home={directory / 'router-config'}", f"--data-home={data_home}",
+            f"--state-home={directory / 'router-state'}", f"--runtime-dir={directory / 'router-run'}",
+            "run", str(router_config), "--admin-port", str(admin_port),
+        ], port=router_port)
+        router = local_url(router_port)
+
+        async with mcp_session(mcp_url) as session:
+            await tool_output(session, "start_release", release_arguments(running_id, root_id, authority.grant))
+        await eventually(lambda: get_state(db, running_id) == "running")
+
+        async with mcp_session(mcp_url) as session:
+            await tool_output(session, "start_release", release_arguments(
+                other_id, unrelated.execution.execution_id, unrelated.grant
+            ))
+
+        async with mcp_session(review_url) as session:
+            available = await session.list_tools()
+            if not any(tool.name.endswith("review_release") for tool in available.tools):
+                raise RuntimeError(f"Review tool is missing from agentgateway: {[tool.name for tool in available.tools]}")
+            cancel_name = next(tool.name for tool in available.tools if tool.name.endswith("cancel_release"))
+            restricted = await session.call_tool(cancel_name, {"execution_id": running_id})
+            if not restricted.isError or "only permits release review" not in str(restricted.content):
+                raise RuntimeError("Goose review route admitted a control operation")
+
+        async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
+            task_id = await delegate_test(client, a2a_base)
+            await asyncio.wait_for(test_agent.ready.wait(), timeout=125)
+            if test_agent.failure:
+                raise RuntimeError(f"OpenSandbox test setup failed: {test_agent.failure}") from test_agent.failure
+            if task_id != test_agent.task_id or not test_agent.command_verified:
+                raise RuntimeError("A2A task did not run its test in OpenSandbox")
+
+            goose_env = {
+                **os.environ, "GOOSE_PATH_ROOT": str(directory / "goose"), "OPENAI_HOST": router,
+                "OPENAI_API_KEY": "lastsignal-local", "GOOSE_TELEMETRY_ENABLED": "false",
+            }
+            transition_execution(db, goose.execution_id, "running")
+            goose_process = await launch(stack, directory, "goose", [
+                goose_binary, "run", "--provider", "openai", "--model", REVIEW_MODEL,
+                "--no-session", "--max-turns", "8", "--no-profile",
+                "--with-streamable-http-extension", review_url,
+                "-t", "Use the lastsignal-release-review skill to review the synthetic release.",
+            ], env=goose_env)
+            await eventually(lambda: goose_process.poll() is not None, timeout=90)
+            if goose_process.returncode or not (
+                providers.reviewed_release and providers.project_context_seen and providers.skill_context_seen
+            ):
+                raise RuntimeError(
+                    f"Goose review evidence incomplete (project context={providers.project_context_seen}, "
+                    f"skill={providers.skill_context_seen}, tool response={providers.reviewed_release}, "
+                    f"tools={sorted(providers.review_tools)}): {(directory / 'goose.log').read_text()[-3200:]}"
+                )
+            transition_execution(db, goose.execution_id, "succeeded")
+
+            controller = asyncio.create_task(asyncio.Event().wait())
+            model_started = asyncio.Event()
+            cancel_model_started = asyncio.Event()
+            transition_execution(db, model.execution_id, "running")
+            transition_execution(db, cancel_model.execution_id, "running")
+            stream = asyncio.create_task(read_late_release(client, router, model_started))
+            cancel_stream = asyncio.create_task(
+                read_late_release(client, router, cancel_model_started, cancellation_probe=True)
+            )
+            try:
+                await wait_for_model(stream, model_started)
+                await wait_for_model(cancel_stream, cancel_model_started)
+                controller.cancel()
+                await asyncio.gather(controller, return_exceptions=True)
+                mark_controller_cancelled(db, running_id)
+                transition_execution(db, root_id, "cancelled")
+
+                async with mcp_session(mcp_url) as session:
+                    await tool_output(session, "revoke_execution", {
+                        "root_execution_id": root_id, "control_token": authority.control_token,
+                    })
+                cancel_stream.cancel()
+                await asyncio.gather(cancel_stream, return_exceptions=True)
+                if not cancel_stream.cancelled():
+                    raise RuntimeError("The Responses cancellation probe did not stop")
+                transition_execution(db, cancel_model.execution_id, "cancelled")
+                await asyncio.wait_for(providers.client_disconnect_observed.wait(), timeout=10)
+
+                async def cancel_agent(execution):
+                    return await cancel_a2a_task(db, execution, client, a2a_url, task_id=task_id)
+
+                delivered = await cancel_tree(db, root_id, {"test_agent": cancel_agent}, timeout=30)
+                if not any(item["kind"] == "test_agent" and item.get("response") == "canceled"
+                           for item in delivered):
+                    raise RuntimeError(f"A2A did not confirm cancellation: {delivered}")
+                providers.release_delayed_output.set()
+                proposed_id = await stream
+                transition_execution(db, model.execution_id, "succeeded")
+                if proposed_id != late_id:
+                    raise RuntimeError("Responses output specified an unexpected test operation")
+
+                async with mcp_session(mcp_url) as session:
+                    result = await session.call_tool(
+                        "start_release", release_arguments(proposed_id, root_id, authority.grant)
+                    )
+                late_denied = result.isError and policy.denials == 1 and get_execution(db, late_id) is None
+                release_test_gate(db, running_id)
+                release_test_gate(db, other_id)
+                await eventually(lambda: worker.poll() is not None)
+                if worker.returncode != 0:
+                    raise RuntimeError("The shared release worker exited unsuccessfully")
+
+                async def observe_controller(_execution):
+                    return observe_local_task(controller)
+
+                async def observe_model(execution):
+                    return observe_local_task(stream if execution.execution_id == model.execution_id else cancel_stream)
+
+                async def observe_goose(_execution):
+                    return RuntimeEvidence("completed", "goose_process", str(goose_process.returncode))
+
+                async def observe_agent(_execution):
+                    return await observe_a2a_task(client, a2a_url, task_id)
+
+                async def observe_sandbox(_execution):
+                    return await test_agent.observe_sandbox()
+
+                receipt = await verify_stop(db, root_id, {
+                    "controller": observe_controller, "model_response": observe_model, "goose_review": observe_goose,
+                    "test_agent": observe_agent, "sandbox": observe_sandbox,
+                }, compute_only_ids=[root_id, model.execution_id, cancel_model.execution_id, goose.execution_id,
+                                     agent.execution_id, sandbox.execution_id])
+                runtime = {operation.execution_id: operation.runtime for operation in receipt.operations}
+                return {
+                    "receipt": asdict(receipt),
+                    "checks": {
+                        "goose_reviewed_via_mcp": providers.reviewed_release,
+                        "agents_md_observed": providers.project_context_seen,
+                        "agent_skill_loaded": providers.skill_context_seen,
+                        "a2a_sandbox_command_verified": test_agent.command_verified,
+                        "a2a_stop_verified": runtime[agent.execution_id].state == "stopped",
+                        "opensandbox_stop_verified": runtime[sandbox.execution_id].state == "stopped",
+                        "review_control_denied": restricted.isError,
+                        "router_fallback_observed": providers.primary_failures > 0 and providers.fallback_streams == 1,
+                        "model_stream_disconnect_observed": providers.client_disconnect_observed.is_set(),
+                        "late_response_denied_at_gateway": late_denied,
+                        "revoked_release_blocked": effect_seq(db, running_id) is None
+                        and get_state(db, running_id) == "authority_denied",
+                        "unrelated_release_committed": effect_seq(db, other_id) is not None,
+                    },
+                }
+            finally:
+                for task in (stream, cancel_stream, controller):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stream, cancel_stream, controller, return_exceptions=True)

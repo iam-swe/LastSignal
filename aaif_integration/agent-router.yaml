@@ -1,0 +1,64 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: lastsignal}
+spec: {controllerName: gateway.envoyproxy.io/gatewayclass-controller}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: lastsignal, namespace: default}
+spec:
+  gatewayClassName: lastsignal
+  listeners:
+  - {name: http, protocol: HTTP, port: $router_port}
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata: {name: lastsignal, namespace: default}
+spec:
+  parentRefs:
+  - {name: lastsignal, kind: Gateway, group: gateway.networking.k8s.io}
+  rules:
+  - matches:
+    - headers: [{type: Exact, name: x-ai-eg-model, value: gpt-lastsig-review}]
+    backendRefs: [{name: fallback}]
+  - matches:
+    - headers: [{type: Exact, name: x-ai-eg-model, value: gpt-lastsig-late}]
+    backendRefs: [{name: primary, priority: 0}, {name: fallback, priority: 1}]
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata: {name: primary, namespace: default}
+spec:
+  schema: {name: OpenAI}
+  backendRef: {name: primary, kind: Backend, group: gateway.envoyproxy.io}
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata: {name: fallback, namespace: default}
+spec:
+  schema: {name: OpenAI}
+  backendRef: {name: fallback, kind: Backend, group: gateway.envoyproxy.io}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata: {name: primary, namespace: default}
+spec:
+  endpoints: [{fqdn: {hostname: localhost, port: $primary_port}}]
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata: {name: fallback, namespace: default}
+spec:
+  endpoints: [{fqdn: {hostname: localhost, port: $fallback_port}}]
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata: {name: lastsignal, namespace: default}
+spec:
+  targetRefs: [{group: gateway.networking.k8s.io, kind: HTTPRoute, name: lastsignal}]
+  retry:
+    numAttemptsPerPriority: 1
+    numRetries: 1
+    retryOn:
+      httpStatusCodes: [503]
+      triggers: [connect-failure, retriable-status-codes]

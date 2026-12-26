@@ -78,16 +78,17 @@ async def get_a2a_task_state(client: httpx.AsyncClient, url: str, execution_id: 
 
 
 async def cancel_a2a_task(
-    db: str | Path, execution: Execution, client: httpx.AsyncClient, url: str
+    db: str | Path, execution: Execution, client: httpx.AsyncClient, url: str, *, task_id: str | None = None
 ) -> str:
     """Send an A2A v0.3 stop and reconcile the reported task status."""
+    task_id = task_id or execution.execution_id
     try:
-        state = await _a2a_task_state(client, url, execution.execution_id, "tasks/cancel")
+        state = await _a2a_task_state(client, url, task_id, "tasks/cancel")
     except A2AResponseError as exc:
         if exc.code != -32002:
             raise
         # A prior delivery may have succeeded even if its response was lost.
-        state = await get_a2a_task_state(client, url, execution.execution_id)
+        state = await get_a2a_task_state(client, url, task_id)
     registry_state = {"canceled": "cancelled", "completed": "succeeded", "failed": "failed"}.get(state)
     if registry_state is not None:
         transition_execution(db, execution.execution_id, registry_state)

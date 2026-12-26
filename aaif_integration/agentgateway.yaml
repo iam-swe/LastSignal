@@ -1,0 +1,35 @@
+config:
+  adminAddr: 127.0.0.1:0
+gateways:
+  default: {bindAddress: 127.0.0.1, port: $gateway_port}
+routes:
+- gateways: [default]
+  matches:
+  - path: {exact: /mcp-$route_token}
+  policies:
+    mcpGuardrails:
+      processors:
+      - kind: remote
+        host: "127.0.0.1:$policy_port"
+        failureMode: failClosed
+        methods: {"tools/call": request}
+  backends:
+  - mcp:
+      targets:
+      - name: lastsignal
+        mcp: {host: "http://127.0.0.1:$mcp_port/mcp"}
+- gateways: [default]
+  matches:
+  - path: {exact: /review-$route_token}
+  policies:
+    mcpGuardrails:
+      processors:
+      - kind: expression
+        condition: 'mcp.params.name != "review_release"'
+        reject: "The Goose route only permits release review"
+        methods: {"tools/call": request}
+  backends:
+  - mcp:
+      targets:
+      - name: lastsignal
+        mcp: {host: "http://127.0.0.1:$mcp_port/mcp"}

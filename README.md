@@ -2,6 +2,73 @@
 
 Verifiable distributed cancellation across the agentic AI ecosystem.
 
+## Phase 6: AAIF integration episode
+
+Phase 6 runs all ten AAIF projects in one synthetic release exercise. It uses
+deterministic local model providers and an actual Docker-backed OpenSandbox
+instance. The episode needs no cloud model credentials or real deployment.
+
+| Project | Role in the episode |
+| --- | --- |
+| AGENTS.md | Goose reads the repository's release-review policy. The local model fixture checks that Goose supplied it. |
+| Agent Skills | Goose loads the [release review skill](.goose/skills/lastsignal-release-review/SKILL.md) and follows its MCP review step. |
+| Goose | Runs the review over a gateway route restricted to the synthetic read-only tool. |
+| MCP | Carries release submission, status, control, and review over Streamable HTTP. |
+| agentgateway | Applies the review route policy and calls a fail-closed ExtMCP processor that reads the current execution grant. The release service rechecks authority when it admits a job. |
+| A2A | Uses the official Python SDK for discovery, nonblocking delegation, cancellation, and a fresh task status check. |
+| OpenSandbox | Runs the fixed test command in a container with deny-by-default egress. A separate lifecycle read checks that the sandbox stopped. |
+| Agent Router | Routes Goose's model calls and sends the second model request to a fallback after an injected provider `503`. |
+| Open Responses | Checks provider-side disconnect on one stream and accepts a late tool-call proposal on a separate stream. Agentgateway denies the retired grant and the proposal creates no release job. |
+| OpenEnv | Runs the episode through its `step` API and returns the Stop Receipt, evidence checks, and reward. |
+
+### Run the episode
+
+Use macOS or Linux with Python 3.12, `uv`, and a running Docker engine. LastSignal
+looks for the pinned upstream executables in the ignored `.aaif-tools/bin/`
+directory, then on `PATH`. The project-local OpenSandbox executable lives at
+`.aaif-tools/opensandbox/bin/opensandbox-server`. Set a `LASTSIGNAL_*` variable
+to select a different executable explicitly.
+
+| Executable | Tested version | Override |
+| --- | --- | --- |
+| [Goose](https://github.com/aaif-goose/goose/releases/tag/v1.64.0) | `1.64.0` | `LASTSIGNAL_GOOSE` |
+| [agentgateway](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) | `1.8.1` | `LASTSIGNAL_AGENTGATEWAY` |
+| [Agent Router CLI](https://github.com/theagentrouter/agent-router/releases/tag/v1.3.0) | `1.3.0` | `LASTSIGNAL_AGENT_ROUTER` |
+| [OpenSandbox server](https://open-sandbox.ai/getting-started/installation) | `1.3.1` | `LASTSIGNAL_OPENSANDBOX_SERVER` |
+
+```bash
+uv sync --locked --extra aaif
+uv tool install opensandbox-server==1.3.1
+docker info
+uv run --locked --extra aaif python -m aaif_integration.openenv_app
+```
+
+The runner passes the selected local Docker context's socket to OpenSandbox.
+If the default socket is unavailable and Colima is running, it can use Colima
+without changing the active context. To select a socket explicitly, set
+`DOCKER_HOST`. For example, with Colima:
+
+```bash
+export DOCKER_HOST="$(docker context inspect colima --format '{{.Endpoints.docker.Host}}')"
+```
+
+The first run may download the Agent Router Envoy runtime and the pinned Docker
+images. The runner uses `.aaif-tools/router-data/` for Envoy. Set
+`LASTSIGNAL_ROUTER_DATA` to use another cache. To expose the OpenEnv API on loopback,
+add `--serve` and send `{"action":{"scenario":"release_stop"}}` to `POST /step`.
+
+A successful episode returns `done: true`, `reward: 1.0`, and a `verified`
+receipt. The in-flight release is blocked at the SQLite effect boundary, and
+an unrelated authorized release commits on the same worker. The release
+service uses ordinary MCP tools for the synthetic job lifecycle. The episode
+tests provider fallback before streaming output starts, cancellation of an
+active stream, and a separate late tool proposal after revocation.
+
+[AAIF project roster](https://aaif.io/projects) ·
+[ExtMCP processors](https://agentgateway.dev/docs/standalone/latest/documentation/mcp/guardrails/processors/) ·
+[Open Responses reference](https://www.openresponses.org/reference) ·
+[OpenEnv environment API](https://huggingface.github.io/OpenEnv/guides/environment-anatomy.html)
+
 ## Phase 5: cancellation verification
 
 ```bash
@@ -39,8 +106,8 @@ effect pending. The demo explicitly declares its controller, local sandbox,
 and A2A fixture compute-only. Other operation kinds need effect coverage for
 a verified receipt. An earlier committed release remains recorded.
 
-The eight-phase roadmap continues with AAIF integrations in Phase 6, fault
-injection and benchmarks in Phase 7, and packaging and open-source release in Phase 8.
+The eight-phase roadmap continues with fault injection and benchmarks in Phase 7
+and packaging and open-source release in Phase 8.
 
 ## Phase 4: revocable execution authority
 
@@ -207,12 +274,15 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 - `worker.py`: independent mock deployment executor.
 - `demo.py`: scripted agent/controller, deterministic test schedule and assertions.
 - `verify_demo.py`: Stop Receipt experiment with local, A2A, and release evidence.
+- `aaif_integration/`: upstream gateway configuration and the OpenEnv episode.
 
 ## Tests
 
 ```bash
 uv run python -m unittest discover -s tests
 ```
+
+Install the `aaif` extra to include the ExtMCP and OpenEnv adapter tests.
 
 The tests cover subtree isolation, registration and cancellation races, retries,
 queued and running releases, and effects committed before delivery. Authority

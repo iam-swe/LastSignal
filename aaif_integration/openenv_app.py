@@ -1,0 +1,97 @@
+"""OpenEnv episode API and command-line runner for the AAIF scenario."""
+
+import argparse
+import asyncio
+import json
+from typing import Literal
+from uuid import uuid4
+
+import httpx
+import uvicorn
+from openenv.core.env_server import Environment, create_app
+from openenv.core.env_server.types import Action, Observation, State
+
+from aaif_integration.scenario import run_scenario
+from aaif_integration.prerequisites import SetupError
+
+
+REQUIRED_CHECKS = {
+    "goose_reviewed_via_mcp", "agents_md_observed", "agent_skill_loaded",
+    "a2a_sandbox_command_verified", "a2a_stop_verified", "opensandbox_stop_verified",
+    "review_control_denied", "router_fallback_observed",
+    "model_stream_disconnect_observed", "late_response_denied_at_gateway", "revoked_release_blocked",
+    "unrelated_release_committed",
+}
+episode_lock = asyncio.Lock()
+
+
+class ReleaseAction(Action):
+    scenario: Literal["release_stop"]
+
+
+class ReleaseObservation(Observation):
+    episode_id: str
+    receipt: dict | None = None
+    checks: dict[str, bool] | None = None
+
+
+class ReleaseEnvironment(Environment):
+    def __init__(self):
+        super().__init__()
+        self._state = State(episode_id=str(uuid4()))
+
+    @property
+    def state(self) -> State:
+        return self._state
+
+    def reset(self, seed=None, episode_id=None, **kwargs) -> ReleaseObservation:
+        self._state = State(episode_id=episode_id or str(uuid4()))
+        return ReleaseObservation(episode_id=self._state.episode_id)
+
+    def step(self, action: ReleaseAction, timeout_s=None, **kwargs) -> ReleaseObservation:
+        return asyncio.run(self.step_async(action, timeout_s=timeout_s, **kwargs))
+
+    async def step_async(self, action: ReleaseAction, timeout_s=None, **kwargs) -> ReleaseObservation:
+        if self._state.step_count:
+            raise ValueError("Reset before starting another LastSignal episode")
+        self._state.step_count += 1
+        # The standalone gateway runtimes share internal host ports across episodes.
+        async with asyncio.timeout(timeout_s or 360), episode_lock:
+            outcome = await run_scenario()
+        receipt, checks = outcome["receipt"], outcome["checks"]
+        reward = float(receipt["verdict"] == "verified"
+                       and all(checks.get(name) is True for name in REQUIRED_CHECKS))
+        return ReleaseObservation(episode_id=self._state.episode_id, receipt=receipt, checks=checks,
+                                  done=True, reward=reward)
+
+
+app = create_app(ReleaseEnvironment, ReleaseAction, ReleaseObservation, env_name="lastsignal")
+
+
+async def run_episode():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://openenv.local", trust_env=False) as client:
+        response = await client.post("/step", json={"action": {"scenario": "release_stop"}})
+        response.raise_for_status()
+        return response.json()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
+    parser.add_argument("--port", type=int, default=8016)
+    args = parser.parse_args()
+    if args.serve:
+        uvicorn.run(app, host="127.0.0.1", port=args.port)
+        return
+    try:
+        result = asyncio.run(run_episode())
+    except SetupError as exc:
+        parser.exit(2, f"LastSignal setup required. {exc}. See README.md for the pinned runtimes.\n")
+    print(json.dumps(result, indent=2))
+    if result.get("reward") != 1.0:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
