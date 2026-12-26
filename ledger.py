@@ -39,6 +39,27 @@ class Revocation:
     seq: int
 
 
+@dataclass(frozen=True, slots=True)
+class OperationSnapshot:
+    execution: Execution
+    request_seq: int | None
+    release_delivery_seq: int | None
+    acknowledgement_seq: int | None
+    job_state: str | None
+    effect_seq: int | None
+    commit_event_seq: int | None
+    denial_seq: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class StopSnapshot:
+    operations: list[OperationSnapshot]
+    request_seq: int | None
+    authority_epoch: int | None
+    revoked_seq: int | None
+    ledger_seq: int
+
+
 class AuthorityDenied(ValueError):
     """An operation lacks valid authority for its execution."""
 
@@ -72,6 +93,7 @@ CREATE TABLE IF NOT EXISTS events (
     execution_id TEXT NOT NULL,
     kind TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_by_execution_and_kind ON events(execution_id, kind, seq);
 CREATE TABLE IF NOT EXISTS effects (
     execution_id TEXT PRIMARY KEY,
     commit_seq INTEGER NOT NULL REFERENCES events(seq)
@@ -93,6 +115,15 @@ CREATE TABLE IF NOT EXISTS release_grants (
     execution_id TEXT PRIMARY KEY NOT NULL REFERENCES executions(execution_id),
     epoch INTEGER NOT NULL CHECK (epoch > 0)
 );
+"""
+
+SUBTREE_CTE = """
+WITH RECURSIVE subtree(execution_id, depth) AS (
+    SELECT execution_id, 0 FROM executions WHERE execution_id = ?
+    UNION ALL
+    SELECT child.execution_id, subtree.depth + 1
+    FROM executions AS child JOIN subtree ON child.parent_id = subtree.execution_id
+)
 """
 
 
@@ -267,13 +298,7 @@ def descendants(db: str | Path, execution_id: str) -> list[Execution]:
 
 def _subtree(conn: sqlite3.Connection, execution_id: str) -> list[Execution]:
     rows = conn.execute(
-        """
-        WITH RECURSIVE subtree(execution_id, depth) AS (
-            SELECT execution_id, 0 FROM executions WHERE execution_id = ?
-            UNION ALL
-            SELECT child.execution_id, subtree.depth + 1
-            FROM executions AS child JOIN subtree ON child.parent_id = subtree.execution_id
-        )
+        SUBTREE_CTE + """
         SELECT executions.*
         FROM subtree JOIN executions USING (execution_id)
         ORDER BY subtree.depth, executions.execution_id
@@ -281,6 +306,73 @@ def _subtree(conn: sqlite3.Connection, execution_id: str) -> list[Execution]:
         (execution_id,),
     )
     return [Execution(**row) for row in rows]
+
+
+def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
+    """Read lineage, control records, and release effect evidence at one SQLite snapshot."""
+    uri = f"{Path(db).resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        rows = conn.execute(
+            SUBTREE_CTE + """
+            SELECT executions.*, jobs.state AS job_state, effects.commit_seq AS effect_seq,
+                   cancellation_requests.request_seq, cancellation_requests.release_delivery_seq,
+                   (SELECT MAX(seq) FROM events
+                    WHERE execution_id = executions.execution_id
+                      AND kind = 'cancellation_acknowledged') AS acknowledgement_seq,
+                   (SELECT MAX(seq) FROM events
+                    WHERE execution_id = executions.execution_id
+                      AND kind = 'effect_committed') AS commit_event_seq,
+                   (SELECT MAX(seq) FROM events
+                    WHERE execution_id = executions.execution_id
+                      AND kind = 'effect_denied') AS denial_seq
+            FROM subtree JOIN executions USING (execution_id)
+            LEFT JOIN jobs USING (execution_id)
+            LEFT JOIN effects USING (execution_id)
+            LEFT JOIN cancellation_requests USING (execution_id)
+            ORDER BY subtree.depth, executions.execution_id
+            """,
+            (execution_id,),
+        ).fetchall()
+        if not rows:
+            raise ValueError(f"Unknown execution: {execution_id}")
+        request_seq = conn.execute(
+            """
+            WITH RECURSIVE ancestors(execution_id, parent_id) AS (
+                SELECT execution_id, parent_id FROM executions WHERE execution_id = ?
+                UNION ALL
+                SELECT parent.execution_id, parent.parent_id
+                FROM executions AS parent JOIN ancestors ON parent.execution_id = ancestors.parent_id
+            )
+            SELECT MIN(request_seq) FROM ancestors JOIN cancellation_requests USING (execution_id)
+            """,
+            (execution_id,),
+        ).fetchone()[0]
+        authority = conn.execute(
+            "SELECT epoch, revoked_seq FROM execution_authorities WHERE root_id = ?",
+            (rows[0]["root_id"],),
+        ).fetchone()
+        ledger_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+
+    operations = [
+        OperationSnapshot(
+            execution=Execution(row["execution_id"], row["parent_id"], row["root_id"],
+                                row["kind"], row["state"]),
+            request_seq=row["request_seq"],
+            release_delivery_seq=row["release_delivery_seq"],
+            acknowledgement_seq=row["acknowledgement_seq"],
+            job_state=row["job_state"],
+            effect_seq=row["effect_seq"],
+            commit_event_seq=row["commit_event_seq"],
+            denial_seq=row["denial_seq"],
+        )
+        for row in rows
+    ]
+    return StopSnapshot(
+        operations, request_seq, authority["epoch"] if authority else None,
+        authority["revoked_seq"] if authority else None, ledger_seq,
+    )
 
 
 def request_cancellation(db: str | Path, execution_id: str) -> list[Execution]:

@@ -2,6 +2,46 @@
 
 Verifiable distributed cancellation across the agentic AI ecosystem.
 
+## Phase 5: cancellation verification
+
+```bash
+uv sync
+uv run python verify_demo.py
+```
+
+The demo reports three outcomes. While delegated work is still running the
+verdict is `partially_cancelled`. After settlement it is `verified`. The
+verified Stop Receipt accounts for a release committed before Stop and a
+second release blocked by the revoked grant. After the A2A status endpoint is
+shut down, a fresh check reports `indeterminate`.
+
+`verify_stop` in `verification.py` returns a versioned Stop Receipt for a root
+or branch. It reads the lineage, requests, revocation, and release effect
+records in one read-only SQLite snapshot. It independently checks local
+task handles and queries A2A `tasks/get` where a runtime probe is configured.
+The receipt records the observation window and the ledger sequence used for
+effect ordering. The Stop boundary is the earliest applicable durable
+cancellation request or root revocation.
+
+| Verdict | Required evidence |
+| --- | --- |
+| `verified` | Every registered operation in scope has terminal runtime evidence, and each direct effect is accounted for. |
+| `partially_cancelled` / `cancellation_pending` | Runtime evidence shows work still active. Partial cancellation also has settled work. |
+| `effect_committed_after_stop` | The effect record and its commit event establish a commit after the Stop boundary. |
+| `indeterminate` | A required status or effect source is missing, unreachable, or inconsistent. |
+| `not_requested` | The ledger contains no applicable durable Stop boundary. |
+
+The receipt reports runtime quiescence and effect evidence separately. It
+keeps each registry state, cancellation delivery, acknowledgement, and
+observed runtime state visible. A cancellation reply alone provides no
+runtime proof, and a missing effect row for an active release leaves its
+effect pending. The demo explicitly declares its controller, local sandbox,
+and A2A fixture compute-only. Other operation kinds need effect coverage for
+a verified receipt. An earlier committed release remains recorded.
+
+The eight-phase roadmap continues with AAIF integrations in Phase 6, fault
+injection and benchmarks in Phase 7, and packaging and open-source release in Phase 8.
+
 ## Phase 4: revocable execution authority
 
 ```bash
@@ -36,7 +76,7 @@ roots use `create_authorized_execution` in `ledger.py`. The Phase 4 server runs
 with `LASTSIGNAL_REQUIRE_AUTHORITY=1`, which requires grants for MCP release
 submission. The Phase 1–3 demos retain their grant-free setup for comparison.
 Credential issuance and database access belong to the trusted local harness.
-Production gateway enforcement and stop verification are later roadmap milestones.
+Production gateway enforcement is a later roadmap milestone.
 
 ## Phase 3: distributed cancellation propagation
 
@@ -161,10 +201,12 @@ depending on arbitrary timing. The word PASS means the failure mode was reproduc
 
 - `ledger.py`: execution registry, execution grants, job lifecycle transactions, and effect evidence.
 - `cancellation.py`: subtree cancellation dispatch and A2A cancellation client.
+- `verification.py`: read-only evidence collection and Stop Receipt verdicts.
 - `mcp_server.py`: ordinary MCP tools for release submission, status, cancellation, and revocation.
 - `a2a_fixture.py`: loopback A2A task status and cancellation fixture.
 - `worker.py`: independent mock deployment executor.
 - `demo.py`: scripted agent/controller, deterministic test schedule and assertions.
+- `verify_demo.py`: Stop Receipt experiment with local, A2A, and release evidence.
 
 ## Tests
 
@@ -176,3 +218,5 @@ The tests cover subtree isolation, registration and cancellation races, retries,
 queued and running releases, and effects committed before delivery. Authority
 tests cover root and credential scope, expiry, reopening a revoked database,
 unavailable authority data, and both orderings of revocation and effect commit.
+Verification tests cover pending and settled work, earlier and late effects,
+unavailable probes, and inconsistent evidence.
