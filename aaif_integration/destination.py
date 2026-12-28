@@ -25,7 +25,7 @@ def read_destination_history(db: Path, operation_id: str) -> list[dict]:
 
 class LostReply(Response):
     async def __call__(self, _scope, receive, _send) -> None:
-        # The durable commit already happened. Wait for the caller's read timeout
+        # The durable operation already happened. Wait for the caller's read timeout
         # and disconnect without sending a response status or body.
         while (await receive())["type"] != "http.disconnect":
             pass

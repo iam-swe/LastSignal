@@ -32,14 +32,20 @@ LOST_REPLY_REQUIRED_CHECKS = REQUIRED_CHECKS - {"revoked_release_blocked"} | {
     "task_status_masked_before_and_after", "initial_effect_unknown", "committed_effect_reconciled",
     "reconciliation_did_not_write",
 }
+MISSING_HANDLE_REQUIRED_CHECKS = REQUIRED_CHECKS - {"a2a_stop_verified"} | {
+    "native_task_created_by_a2a_delegate", "native_gateway_admission_observed", "a2a_delegate_restarted",
+    "mcp_creation_reply_lost_before_handle_persisted", "recovery_without_redispatch",
+    "queued_write_blocked_after_revocation", "receipt_preserves_missing_task_uncertainty",
+}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
+MISSING_HANDLE = "native_tasks_missing_handle"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
 class ReleaseAction(Action):
-    scenario: Literal["release_stop", "native_tasks_pair", "native_tasks_lost_reply"] | LiveFault
+    scenario: Literal["release_stop", "native_tasks_pair", "native_tasks_lost_reply", "native_tasks_missing_handle"] | LiveFault
 
 
 class ReleaseObservation(Observation):
@@ -49,6 +55,7 @@ class ReleaseObservation(Observation):
     fault: dict | None = None
     comparison: dict | None = None
     lost_reply: dict | None = None
+    missing_handle: dict | None = None
 
 
 class ReleaseEnvironment(Environment):
@@ -76,6 +83,13 @@ class ReleaseEnvironment(Environment):
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
             if pair:
                 return await self.run_native_pair()
+            if action.scenario == MISSING_HANDLE:
+                outcome = await run_scenario(missing_handle=True)
+                receipt, checks = outcome["receipt"], outcome["checks"]
+                reward = float(receipt["verdict"] == "indeterminate"
+                               and all(checks.get(name) is True for name in MISSING_HANDLE_REQUIRED_CHECKS))
+                return ReleaseObservation(episode_id=self._state.episode_id, receipt=receipt, checks=checks,
+                                          missing_handle=outcome["missing_handle"], done=True, reward=reward)
             if action.scenario == LOST_REPLY:
                 outcome = await run_scenario(lost_reply=True)
                 checks = outcome["checks"]
@@ -128,7 +142,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
     parser.add_argument("--port", type=int, default=8016)
-    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY), default="release_stop")
+    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE),
+                        default="release_stop")
     args = parser.parse_args()
     if args.serve:
         uvicorn.run(app, host="127.0.0.1", port=args.port)

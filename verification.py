@@ -168,12 +168,29 @@ async def verify_stop(
     probes = probes or {}
     release_probes = release_probes or {}
 
+    async def observe_runtime(execution: Execution, probe: RuntimeProbe) -> RuntimeEvidence:
+        try:
+            async with asyncio.timeout(timeout):
+                runtime = await probe(execution)
+        except TimeoutError:
+            return RuntimeEvidence("unknown", "runtime_probe", reason="Status probe timed out")
+        except Exception:
+            return RuntimeEvidence("unknown", "runtime_probe", reason="Status probe failed")
+        if not isinstance(runtime, RuntimeEvidence):
+            return RuntimeEvidence("unknown", "runtime_probe", reason="Invalid status observation")
+        if runtime.state not in TERMINAL_RUNTIME_STATES | {"active", "unknown"}:
+            return RuntimeEvidence("unknown", runtime.source, runtime.state, "Unrecognized runtime state")
+        return runtime
+
     async def observe(operation: OperationSnapshot) -> OperationEvidence:
         execution = operation.execution
+        probe = probes.get(execution.kind)
         if execution.kind == RELEASE_JOB_KIND:
             release_probe = release_probes.get(execution.execution_id)
             if release_probe is None:
                 runtime, effect = _observe_release(operation, stop_seq, snapshot.revoked_seq)
+                if probe is not None:
+                    runtime = await observe_runtime(execution, probe)
             else:
                 try:
                     async with asyncio.timeout(timeout):
@@ -182,20 +199,8 @@ async def verify_stop(
                     runtime = RuntimeEvidence("unknown", "release_probe", reason="External evidence probe failed")
                     effect = EffectEvidence("unknown", "release_probe", reason="External evidence probe failed")
         else:
-            probe = probes.get(execution.kind)
-            runtime = RuntimeEvidence("unknown", "runtime_probe", reason="No status probe configured")
-            if probe is not None:
-                try:
-                    async with asyncio.timeout(timeout):
-                        runtime = await probe(execution)
-                except TimeoutError:
-                    runtime = RuntimeEvidence("unknown", "runtime_probe", reason="Status probe timed out")
-                except Exception:
-                    runtime = RuntimeEvidence("unknown", "runtime_probe", reason="Status probe failed")
-            if not isinstance(runtime, RuntimeEvidence):
-                runtime = RuntimeEvidence("unknown", "runtime_probe", reason="Invalid status observation")
-            elif runtime.state not in TERMINAL_RUNTIME_STATES | {"active", "unknown"}:
-                runtime = RuntimeEvidence("unknown", runtime.source, runtime.state, "Unrecognized runtime state")
+            runtime = (await observe_runtime(execution, probe) if probe is not None else
+                       RuntimeEvidence("unknown", "runtime_probe", reason="No status probe configured"))
             if execution.execution_id in compute_only_ids:
                 effect = EffectEvidence("not_applicable", "compute_only_declaration")
             else:

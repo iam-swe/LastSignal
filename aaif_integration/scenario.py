@@ -27,13 +27,16 @@ from ledger import (
     mark_controller_cancelled, observations, release_test_gate, transition_execution,
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
-from aaif_integration.delegation import RELEASE_ARTIFACT, SandboxTestAgent, delegate_test, read_delegated_release_task
+from aaif_integration.delegation import (
+    RELEASE_ARTIFACT, SandboxTestAgent, delegate_test, observe_sandbox_lifecycle, read_delegated_release_task,
+)
 from aaif_integration.destination import read_destination_history
 from aaif_integration.gateway import start_policy
 from aaif_integration.lost_reply import observe_effect, observe_task
 from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
 from aaif_integration.native_tasks import EXTENSION, PROTOCOL, NativeTaskClient, native_release_app
 from aaif_integration.prerequisites import TOOLS, executable, sandbox_environment
+from aaif_integration.restart_delegate import RECOVERY_ARTIFACT, read_intent, read_task_in_state, sandbox_handle
 
 
 CONFIG = Path(__file__).resolve().parent
@@ -41,6 +44,7 @@ REVIEW_FILES = (Path("AGENTS.md"), Path(".goose/skills/lastsignal-release-review
 LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"]
 PAIRED_RELEASE_ID = "release-native-mcp-pair"
 LOST_REPLY_RELEASE_ID = "release-native-lost-reply"
+MISSING_HANDLE_RELEASE_ID = "release-native-missing-handle"
 MASK_TASK_STATUS = """    mcpAuthorization:
       rules:
       - deny: 'mcp.methodName == "tasks/get"'"""
@@ -121,8 +125,9 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
 
 async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
+    missing_handle: bool = False,
 ) -> dict:
-    if sum((fault is not None, revoke_native is not None, lost_reply)) > 1:
+    if sum((fault is not None, revoke_native is not None, lost_reply, missing_handle)) > 1:
         raise ValueError("Choose one live cancellation schedule")
     gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
     router_binary = executable("aigw", "LASTSIGNAL_AGENT_ROUTER")
@@ -144,15 +149,19 @@ async def run_scenario(
         model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
         cancel_model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
         goose = create_execution(db, kind="goose_review", parent_id=root_id, grant=authority.grant)
-        native = revoke_native is not None or lost_reply
+        native = revoke_native is not None or lost_reply or missing_handle
         if native:
-            running_id = LOST_REPLY_RELEASE_ID if lost_reply else PAIRED_RELEASE_ID
+            running_id = MISSING_HANDLE_RELEASE_ID if missing_handle else (
+                LOST_REPLY_RELEASE_ID if lost_reply else PAIRED_RELEASE_ID
+            )
             other_id, late_id = "release-unrelated", "release-late-proposal"
         else:
             running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
 
-        local = {name: stack.enter_context(new_listener()) for name in ("primary", "fallback", "a2a")}
-        primary_port, fallback_port, a2a_port = (local[name].getsockname()[1] for name in local)
+        names = ("primary", "fallback") if missing_handle else ("primary", "fallback", "a2a")
+        local = {name: stack.enter_context(new_listener()) for name in names}
+        primary_port, fallback_port = (local[name].getsockname()[1] for name in ("primary", "fallback"))
+        a2a_port = free_port() if missing_handle else local["a2a"].getsockname()[1]
         mcp_port, gateway_port, router_port, sandbox_port, admin_port = (free_port() for _ in range(5))
         route_token = secrets.token_hex(16)
         native_route = ""
@@ -160,7 +169,8 @@ async def run_scenario(
         if native:
             listener = stack.enter_context(new_listener())
             native_port = listener.getsockname()[1]
-            await stack.enter_async_context(serve(native_release_app(db), listener))
+            app = native_release_app(db, drop_creation_reply_for=running_id if missing_handle else None)
+            await stack.enter_async_context(serve(app, listener))
             task_http = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=20))
             native_tasks = NativeTaskClient(task_http, f"{local_url(gateway_port)}/tasks-{route_token}")
             native_route = Template((CONFIG / "native-task-route.yaml").read_text()).substitute(
@@ -180,20 +190,19 @@ async def run_scenario(
         await launch(stack, directory, "opensandbox", [sandbox_binary, "--config", str(sandbox_config)],
                      env=sandbox_env, port=sandbox_port)
 
-        providers = ModelProviders(late_id)
+        providers = ModelProviders(late_id, review_state="queued" if missing_handle else "running")
         await stack.enter_async_context(serve(providers.primary, local["primary"]))
         await stack.enter_async_context(serve(providers.fallback, local["fallback"]))
         a2a_base = local_url(a2a_port)
         a2a_url = f"{a2a_base}/a2a"
-        test_agent = SandboxTestAgent(
-            db, agent.execution_id, sandbox.execution_id, ConnectionConfig(
-                domain=f"127.0.0.1:{sandbox_port}", api_key=sandbox_key, use_server_proxy=True, disable_metrics=True,
-            ), submit_release=submit_native_release if native else None,
-        )
-        a2a_service = await stack.enter_async_context(AsyncExitStack())
-        await a2a_service.enter_async_context(serve(test_agent.app(a2a_url), local["a2a"]))
-
-        stack.push_async_callback(test_agent.close)
+        sandbox_connection = ConnectionConfig(domain=f"127.0.0.1:{sandbox_port}", api_key=sandbox_key,
+                                              use_server_proxy=True, disable_metrics=True)
+        if not missing_handle:
+            test_agent = SandboxTestAgent(db, agent.execution_id, sandbox.execution_id, sandbox_connection,
+                                          submit_release=submit_native_release if native else None)
+            a2a_service = await stack.enter_async_context(AsyncExitStack())
+            await a2a_service.enter_async_context(serve(test_agent.app(a2a_url), local["a2a"]))
+            stack.push_async_callback(test_agent.close)
 
         mcp_env = {
             **os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_PORT": str(mcp_port),
@@ -219,8 +228,11 @@ async def run_scenario(
                          env=destination_env, port=destination_port)
             worker_env.update(LASTSIGNAL_DESTINATION_OPERATION=running_id, LASTSIGNAL_DESTINATION_URL=destination_url,
                               LASTSIGNAL_DESTINATION_WRITE_TOKEN=write_token)
-        worker = await launch(stack, directory, "worker", [sys.executable, str(ROOT / "worker.py"), "--jobs", "2"],
-                              env=worker_env)
+        async def start_worker():
+            return await launch(stack, directory, "worker", [sys.executable, str(ROOT / "worker.py"), "--jobs", "2"],
+                                env=worker_env)
+
+        worker = None if missing_handle else await start_worker()
         grpc_server, policy_port, policy = await start_policy(db)
         stack.push_async_callback(grpc_server.stop, 0)
         gateway_config = configure(
@@ -266,16 +278,46 @@ async def run_scenario(
                 raise RuntimeError("Goose review route admitted a control operation")
 
         async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
-            task_id = await delegate_test(client, a2a_base)
-            await asyncio.wait_for(test_agent.ready.wait(), timeout=125)
-            if test_agent.failure:
-                raise RuntimeError(f"A2A release setup failed: {test_agent.failure}") from test_agent.failure
-            if task_id != test_agent.task_id or not test_agent.command_verified:
-                raise RuntimeError("A2A task did not run its test in OpenSandbox")
-            if native:
-                release_task_id = await read_delegated_release_task(client, a2a_url, task_id)
-                await eventually(lambda: get_state(db, running_id) == "running")
+            if missing_handle:
+                delegate_env = {
+                    **os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_DELEGATE_PORT": str(a2a_port),
+                    "LASTSIGNAL_DELEGATE_EXECUTION": agent.execution_id, "LASTSIGNAL_SANDBOX_EXECUTION": sandbox.execution_id,
+                    "LASTSIGNAL_SANDBOX_DOMAIN": f"127.0.0.1:{sandbox_port}", "LASTSIGNAL_SANDBOX_KEY": sandbox_key,
+                    "LASTSIGNAL_DELEGATE_OPERATION": running_id, "LASTSIGNAL_DELEGATE_MCP_URL": native_tasks.url,
+                    "LASTSIGNAL_DELEGATE_EPOCH": str(authority.grant.epoch), "LASTSIGNAL_DELEGATE_GRANT": authority.grant.token,
+                }
+                delegate_command = [sys.executable, "-m", "aaif_integration.restart_delegate"]
+                original = await launch(stack, directory, "a2a-original", delegate_command, env=delegate_env, port=a2a_port)
+                message_id = str(uuid4())
+                task_id = await delegate_test(client, a2a_base, message_id=message_id)
+                original_task = await read_task_in_state(client, a2a_url, task_id, "failed", timeout=145)
+                original_intent = read_intent(db, running_id)
+                attempts_before_restart = policy.release_submission_attempts.total()
+                if (original_intent is None or original_intent["task_handle"] is not None or original_task.get("artifacts")
+                        or get_state(db, running_id) != "queued"):
+                    raise RuntimeError("Expected a queued release whose MCP creation reply never reached the delegate")
+                await asyncio.to_thread(stop_process, original)
+                restarted = await launch(stack, directory, "a2a-restarted", delegate_command, env=delegate_env, port=a2a_port)
+                check_release_grant(db, agent.execution_id, authority.grant)
+                recovery_task_id = await delegate_test(client, a2a_base, message_id=message_id)
+                recovery = await read_task_in_state(client, a2a_url, recovery_task_id, "completed")
+                recovered_dispatch = next((part["data"] for artifact in recovery.get("artifacts", [])
+                                           if artifact.get("name") == RECOVERY_ARTIFACT for part in artifact["parts"]
+                                           if part.get("kind") == "data"), None)
+                check_release_grant(db, agent.execution_id, authority.grant)
+                attempts_after_restart = policy.release_submission_attempts.total()
                 await submit_unrelated_release()
+            else:
+                task_id = await delegate_test(client, a2a_base)
+                await asyncio.wait_for(test_agent.ready.wait(), timeout=125)
+                if test_agent.failure:
+                    raise RuntimeError(f"A2A release setup failed: {test_agent.failure}") from test_agent.failure
+                if task_id != test_agent.task_id or not test_agent.command_verified:
+                    raise RuntimeError("A2A task did not run its test in OpenSandbox")
+                if native:
+                    release_task_id = await read_delegated_release_task(client, a2a_url, task_id)
+                    await eventually(lambda: get_state(db, running_id) == "running")
+                    await submit_unrelated_release()
 
             goose_env = {
                 **os.environ, "GOOSE_PATH_ROOT": str(directory / "goose"), "OPENAI_HOST": router,
@@ -352,17 +394,20 @@ async def run_scenario(
                 async def cancel_native_release(_execution):
                     return await native_tasks.cancel(release_task_id, control_token=authority.control_token)
 
-                adapters = {"test_agent": cancel_agent}
-                if native:
+                adapters = {} if missing_handle else {"test_agent": cancel_agent}
+                if native and not missing_handle:
                     adapters["mcp_release"] = cancel_native_release
                 delivered = await cancel_tree(db, root_id, adapters, timeout=30)
                 agent_delivery = next(item for item in delivered if item["kind"] == "test_agent")
-                if fault == "a2a_reply_lost":
+                if missing_handle:
+                    revoked_seq = await revoke()
+                    queued_at_revocation = get_state(db, running_id) == "queued"
+                elif fault == "a2a_reply_lost":
                     if not reply_dropped or agent_delivery["delivery"] != "failed":
                         raise RuntimeError(f"Expected a lost A2A cancellation reply: {agent_delivery}")
                 elif agent_delivery.get("response") != "canceled":
                     raise RuntimeError(f"A2A did not confirm cancellation: {delivered}")
-                if native:
+                if native and not missing_handle:
                     native_delivery = next(item for item in delivered if item["kind"] == "mcp_release")
                     if native_delivery.get("response") != "acknowledged":
                         raise RuntimeError(f"MCP Tasks cancellation failed: {native_delivery}")
@@ -413,6 +458,8 @@ async def run_scenario(
                         "name": fault, "passed": rejected and get_execution(db, probe_id) is None,
                         "valid_grant_rejected": rejected, "probe_registered": get_execution(db, probe_id) is not None,
                     }
+                if missing_handle:
+                    worker = await start_worker()
                 if not lost_reply:
                     release_test_gate(db, running_id)
                 release_test_gate(db, other_id)
@@ -433,12 +480,22 @@ async def run_scenario(
                     return await observe_a2a_task(client, a2a_url, task_id)
 
                 async def observe_sandbox(_execution):
+                    if missing_handle:
+                        accepted = any(event["kind"] == "sandbox_termination_accepted"
+                                       for event in observations(db, sandbox.execution_id))
+                        return await observe_sandbox_lifecycle(sandbox_connection, sandbox_handle(db, sandbox.execution_id),
+                                                               accepted)
                     return await test_agent.observe_sandbox()
 
                 probes = {
                     "controller": observe_controller, "model_response": observe_model, "goose_review": observe_goose,
                     "test_agent": observe_agent, "sandbox": observe_sandbox,
                 }
+                if missing_handle:
+                    async def observe_missing_handle(_execution):
+                        return RuntimeEvidence("unknown", "mcp_task_handle", reason="Creation reply and task handle unavailable")
+
+                    probes["mcp_release"] = observe_missing_handle
                 compute_only = [root_id, model.execution_id, cancel_model.execution_id, goose.execution_id,
                                 agent.execution_id, sandbox.execution_id]
                 experiment = {}
@@ -521,6 +578,50 @@ async def run_scenario(
                         "reconciliation_did_not_write": history_before == history_after
                         and [e["kind"] for e in history_after].count("write_attempted") == 1,
                     }
+                elif missing_handle:
+                    events = observations(db, running_id)
+                    kinds = [event["kind"] for event in events]
+                    sequence = {event["kind"]: event["seq"] for event in events}
+                    intent = read_intent(db, running_id)
+                    release = next(op for op in receipt.operations if op.execution_id == running_id)
+                    sandbox_checks = observations(db, sandbox.execution_id)
+                    outcome_checks.update({
+                        "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
+                        "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
+                        "a2a_sandbox_command_verified": any(e["kind"] == "sandbox_test_passed" for e in sandbox_checks),
+                        "a2a_delegate_restarted": original.poll() is not None and original.pid != restarted.pid
+                        and task_id != recovery_task_id and runtime[agent.execution_id].state == "unknown"
+                        and runtime[agent.execution_id].reason == "Remote task was not found",
+                        "mcp_creation_reply_lost_before_handle_persisted": intent == original_intent
+                        and intent["task_handle"] is None and not original_task.get("artifacts")
+                        and sequence["delegate_dispatch_intent_saved"] < sequence["job_accepted"]
+                        < sequence["mcp_task_creation_reply_lost"] < sequence["delegate_replayed_intent_without_redispatch"],
+                        "recovery_without_redispatch": recovered_dispatch == {
+                            "operation_id": running_id, "dispatch": "held", "mcp_task_handle_persisted": False,
+                        } and attempts_before_restart == attempts_after_restart == policy.release_submission_attempts[running_id] == 1
+                        and kinds.count("job_accepted") == 1 and kinds.count("delegate_replayed_intent_without_redispatch") == 1,
+                        "queued_write_blocked_after_revocation": queued_at_revocation and effect_seq(db, running_id) is None
+                        and sequence["delegate_replayed_intent_without_redispatch"] < sequence["controller_cancelled"]
+                        < revoked_seq < sequence["worker_claimed"] < sequence["effect_denied"]
+                        and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds,
+                        "receipt_preserves_missing_task_uncertainty": receipt.verdict == "indeterminate"
+                        and release.runtime.state == "unknown" and release.effect.state == "prevented"
+                        and release.effect.seq == sequence["effect_denied"],
+                    })
+                    experiment = {"missing_handle": {
+                        "operation_id": running_id, "a2a_message_id": message_id, "original_a2a_task_id": task_id,
+                        "recovery_a2a_task_id": recovery_task_id, "original_delegate_pid": original.pid,
+                        "restarted_delegate_pid": restarted.pid, "mcp_protocol_version": PROTOCOL,
+                        "recovery_artifact": recovered_dispatch, "mcp_task_handle_persisted": intent["task_handle"] is not None,
+                        "submission_attempts_before_restart": attempts_before_restart,
+                        "submission_attempts_after_restart": attempts_after_restart,
+                        "accepted_submissions": kinds.count("job_accepted"),
+                        "task_cancel_deliveries": kinds.count("mcp_task_cancel_received"),
+                        "queued_at_revocation": queued_at_revocation, "local_stop_seq": sequence["controller_cancelled"],
+                        "revocation_seq": revoked_seq, "denial_seq": sequence["effect_denied"],
+                        "protected_commit_seq": effect_seq(db, running_id),
+                        "unrelated_commit_seq": effect_seq(db, other_id), "events": events,
+                    }}
                 elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)
@@ -565,8 +666,10 @@ async def run_scenario(
                         "goose_reviewed_via_mcp": providers.reviewed_release,
                         "agents_md_observed": providers.project_context_seen,
                         "agent_skill_loaded": providers.skill_context_seen,
-                        "a2a_sandbox_command_verified": test_agent.command_verified,
-                        "a2a_stop_verified": runtime[agent.execution_id].state == "stopped",
+                        **({} if missing_handle else {
+                            "a2a_sandbox_command_verified": test_agent.command_verified,
+                            "a2a_stop_verified": runtime[agent.execution_id].state == "stopped",
+                        }),
                         "opensandbox_stop_verified": runtime[sandbox.execution_id].state == "stopped",
                         "review_control_denied": restricted.isError,
                         "router_fallback_observed": providers.primary_failures > 0 and providers.fallback_streams == 1,

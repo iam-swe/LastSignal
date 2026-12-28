@@ -24,8 +24,9 @@ def _sse(kind: str, **fields) -> str:
 
 
 class ModelProviders:
-    def __init__(self, late_id: str):
+    def __init__(self, late_id: str, *, review_state: str = "running"):
         self.late_id = late_id
+        self.review_state = review_state
         self.release_delayed_output = asyncio.Event()
         self.client_disconnect_observed = asyncio.Event()
         self.primary_failures = 0
@@ -51,7 +52,7 @@ class ModelProviders:
         self.project_context_seen |= POLICY_MARKER in context
         tool_messages = " ".join(json.dumps(msg) for msg in messages if msg.get("role") == "tool")
         self.skill_context_seen |= SKILL_MARKER in tool_messages
-        self.reviewed_release |= "execution_id" in tool_messages and "running" in tool_messages
+        self.reviewed_release |= "execution_id" in tool_messages and self.review_state in tool_messages
         functions = [tool["function"] for tool in body.get("tools", []) if "function" in tool]
         names = [function["name"] for function in functions]
         self.review_tools.update(names)

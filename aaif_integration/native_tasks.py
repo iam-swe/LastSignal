@@ -12,6 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from aaif_integration.destination import LostReply
 from ledger import (
     AuthorityDenied, ExecutionGrant, create_job, read_native_release_task, request_native_release_cancel,
 )
@@ -57,31 +58,34 @@ def _task_result(task_id: str, task: dict, *, created: bool = False) -> dict:
         "lastUpdatedAt": datetime.fromtimestamp(task["updated_at"], UTC).isoformat(),
     }
     if status == "completed" and not created:
-        result["result"] = _complete_tool(job_state, task_id, task["commit_seq"])
+        result["result"] = _complete_tool(job_state, task["execution_id"], task["commit_seq"])
     if status == "failed":
         result["error"] = {"code": -32603, "message": "Destination reply unavailable"}
     return result
 
 
-def _start_task(db: Path, params: dict) -> dict:
+def _start_task(db: Path, params: dict, *, opaque_task_for: str | None) -> dict:
     args = params.get("arguments")
     if params.get("name") != TOOL_NAME or not isinstance(args, dict) or not (
         all(isinstance(args.get(key), str) and args[key] for key in ("execution_id", "parent_execution_id", "grant_token"))
         and type(args.get("grant_epoch")) is int
     ):
         raise TaskProtocolError(-32602, "Expected a release ID, parent and execution grant")
-    task_id = args["execution_id"]
+    execution_id = args["execution_id"]
+    task_handle = str(uuid4()) if execution_id == opaque_task_for else None
     try:
         created_at = create_job(
-            db, task_id, parent_id=args["parent_execution_id"],
-            grant=ExecutionGrant(args["grant_epoch"], args["grant_token"]), native_task=True,
+            db, execution_id, parent_id=args["parent_execution_id"],
+            grant=ExecutionGrant(args["grant_epoch"], args["grant_token"]), native_task=True, task_handle=task_handle,
         )
     except (ValueError, sqlite3.IntegrityError):
-        return _complete_tool("authority_denied", task_id)
-    return _task_result(task_id, {"state": "queued", "created_at": created_at, "updated_at": created_at}, created=True)
+        return _complete_tool("authority_denied", execution_id)
+    return _task_result(task_handle or execution_id, {
+        "state": "queued", "created_at": created_at, "updated_at": created_at,
+    }, created=True)
 
 
-def _dispatch(db: Path, method: str, params: dict, control_token: str | None) -> dict:
+def _dispatch(db: Path, method: str, params: dict, control_token: str | None, *, opaque_task_for: str | None) -> dict:
     meta = params.get("_meta")
     if not isinstance(meta, dict) or meta.get(VERSION) != PROTOCOL:
         raise TaskProtocolError(-32022, "Unsupported MCP protocol version", data={"supported": [PROTOCOL]})
@@ -106,7 +110,7 @@ def _dispatch(db: Path, method: str, params: dict, control_token: str | None) ->
             "requiredCapabilities": {"extensions": {EXTENSION: {}}},
         })
     if method == "tools/call":
-        return _start_task(db, params)
+        return _start_task(db, params, opaque_task_for=opaque_task_for)
 
     task_id = params.get("taskId")
     if not isinstance(task_id, str) or not task_id:
@@ -127,8 +131,8 @@ def _dispatch(db: Path, method: str, params: dict, control_token: str | None) ->
     return _task_result(task_id, task)
 
 
-def native_release_app(db: Path) -> Starlette:
-    async def handle(request: Request) -> JSONResponse:
+def native_release_app(db: Path, *, drop_creation_reply_for: str | None = None) -> Starlette:
+    async def handle(request: Request):
         envelope = {"jsonrpc": "2.0", "id": None}
         status_code = 200
         try:
@@ -153,7 +157,11 @@ def native_release_app(db: Path) -> Starlette:
             ):
                 status_code = 400
                 raise TaskProtocolError(-32020, "MCP routing header mismatch")
-            result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"))
+            result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"),
+                               opaque_task_for=drop_creation_reply_for)
+            if (drop_creation_reply_for is not None and result.get("resultType") == "task"
+                    and params["arguments"]["execution_id"] == drop_creation_reply_for):
+                return LostReply()
             envelope["result"] = {
                 "resultType": "complete", **result,
                 "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "lastsignal-release", "version": "1.0"}},

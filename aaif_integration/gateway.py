@@ -1,5 +1,6 @@
 """Stateful admission at agentgateway's pinned ExtMCP interface."""
 
+from collections import Counter
 import json
 import sqlite3
 from pathlib import Path
@@ -16,6 +17,7 @@ class ReleasePolicy(services.ExtMcpServicer):
         self.db = db
         self.denials = 0
         self.admitted_release_ids: set[str] = set()
+        self.release_submission_attempts: Counter[str] = Counter()
 
     async def CheckRequest(self, request, context):
         try:
@@ -30,6 +32,7 @@ class ReleasePolicy(services.ExtMcpServicer):
                         or not isinstance(args.get("execution_id"), str)
                         or not isinstance(args.get("parent_execution_id"), str)):
                     raise AuthorityDenied("Execution grant required")
+                self.release_submission_attempts[args["execution_id"]] += 1
                 check_release_grant(
                     self.db, args["parent_execution_id"], ExecutionGrant(args["grant_epoch"], args["grant_token"])
                 )

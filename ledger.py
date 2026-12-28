@@ -125,6 +125,10 @@ CREATE TABLE IF NOT EXISTS native_release_tasks (
     updated_at REAL NOT NULL,
     cancel_received_seq INTEGER REFERENCES events(seq)
 );
+CREATE TABLE IF NOT EXISTS native_task_handles (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    execution_id TEXT UNIQUE NOT NULL REFERENCES native_release_tasks(execution_id)
+);
 """
 
 SUBTREE_CTE = """
@@ -457,7 +461,7 @@ def record(conn: sqlite3.Connection, execution_id: str, kind: str) -> int:
 
 def create_job(
     db: str | Path, execution_id: str, *, parent_id: str | None = None,
-    grant: ExecutionGrant | None = None, native_task: bool = False,
+    grant: ExecutionGrant | None = None, native_task: bool = False, task_handle: str | None = None,
 ) -> float | None:
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -478,6 +482,8 @@ def create_job(
                 "INSERT INTO native_release_tasks (execution_id, created_at, updated_at) VALUES (?, ?, ?)",
                 (execution_id, now, now),
             )
+            if task_handle is not None:
+                conn.execute("INSERT INTO native_task_handles VALUES (?, ?)", (task_handle, execution_id))
             return now
         return None
 
@@ -519,13 +525,14 @@ def read_native_release_task(
             SELECT native_release_tasks.*, jobs.state, effects.commit_seq, execution_authorities.control_digest
             FROM native_release_tasks JOIN jobs USING (execution_id) JOIN executions USING (execution_id)
             JOIN execution_authorities USING (root_id) LEFT JOIN effects USING (execution_id)
-            WHERE execution_id = ?
+            LEFT JOIN native_task_handles USING (execution_id)
+            WHERE COALESCE(native_task_handles.task_id, native_release_tasks.execution_id) = ?
             """, (task_id,),
         ).fetchone()
         if task is None:
             return None
         _check_control(task["control_digest"], control_token, required=True)
-        return {key: task[key] for key in ("state", "created_at", "updated_at", "commit_seq")}
+        return {key: task[key] for key in ("execution_id", "state", "created_at", "updated_at", "commit_seq")}
 
 
 def request_native_release_cancel(db: str | Path, task_id: str, *, control_token: str | None) -> None:
@@ -533,17 +540,22 @@ def request_native_release_cancel(db: str | Path, task_id: str, *, control_token
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         task = conn.execute(
-            "SELECT cancel_received_seq FROM native_release_tasks WHERE execution_id = ?", (task_id,),
+            """
+            SELECT native_release_tasks.execution_id, cancel_received_seq FROM native_release_tasks
+            LEFT JOIN native_task_handles USING (execution_id)
+            WHERE COALESCE(native_task_handles.task_id, native_release_tasks.execution_id) = ?
+            """, (task_id,),
         ).fetchone()
         if task is None:
             raise ValueError("Unknown native release task")
-        job = _release_for_control(conn, task_id, control_token, True)
+        execution_id = task["execution_id"]
+        job = _release_for_control(conn, execution_id, control_token, True)
         if task["cancel_received_seq"] is None and job["state"] in ACTIVE_STATES:
-            _request_cancellation(conn, task_id)
-            seq = record(conn, task_id, "mcp_task_cancel_received")
+            _request_cancellation(conn, execution_id)
+            seq = record(conn, execution_id, "mcp_task_cancel_received")
             # The schedule withholds delivery to the worker until its pending write settles.
             conn.execute(
-                "UPDATE native_release_tasks SET cancel_received_seq = ? WHERE execution_id = ?", (seq, task_id),
+                "UPDATE native_release_tasks SET cancel_received_seq = ? WHERE execution_id = ?", (seq, execution_id),
             )
 
 

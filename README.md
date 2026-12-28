@@ -272,6 +272,45 @@ destination sequence numbers refer to different ledgers. The phase gates put
 local Stop before dispatch, and the destination ledger orders commit before
 its fence. [Recorded run](benchmark-native-lost-reply.json)
 
+### Restart after the MCP creation reply is lost
+
+Run the missing-handle scene with the same [live setup](#run-the-episode):
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif --scenario native_tasks_missing_handle > missing-handle.json
+jq '.observation as $o | $o.missing_handle as $run | {
+  operation: $run.operation_id,
+  delegate_pids: [$run.original_delegate_pid, $run.restarted_delegate_pid],
+  submission_attempts: [$run.submission_attempts_before_restart, $run.submission_attempts_after_restart],
+  task_cancel_deliveries: $run.task_cancel_deliveries,
+  queued_at_revocation: $run.queued_at_revocation,
+  revocation_seq: $run.revocation_seq,
+  denial_seq: $run.denial_seq,
+  unrelated_commit_seq: $run.unrelated_commit_seq,
+  receipt: $o.receipt.verdict,
+  release: ($o.receipt.operations[] | select(.execution_id == $run.operation_id) | {runtime: .runtime.state, effect: .effect.state})
+}' missing-handle.json
+```
+
+The delegate records its intent before calling the native MCP release tool
+through agentgateway. The server durably queues Release A with an opaque
+task handle and drops the creation response. The first delegate times out
+before it can save the handle or return an A2A artifact containing it.
+
+The harness shuts down that A2A server process, starts a replacement on the
+same address, and replays the same A2A message while the grant is still valid.
+The replacement returns a recovery artifact from the persisted intent. The
+gateway observes one submission in total and the task receives zero MCP cancel
+deliveries. Goose reviews the queued release through its read-only tool.
+
+The harness then revokes the grant and starts the shared release worker. Its
+SQLite checkpoint denies the queued write, and independently authorized
+Release B commits. The receipt keeps MCP runtime status `unknown` and reports
+the write as `prevented` from the worker's durable denial. The overall verdict
+is `indeterminate` because runtime evidence remains incomplete. OpenEnv
+requires this combination, along with the restart, submission count and
+unrelated commit. [Recorded run](benchmark-native-missing-handle.json)
+
 ## Phase 5: cancellation verification
 
 ```bash

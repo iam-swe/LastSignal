@@ -9,7 +9,9 @@ if not all(find_spec(name) for name in ("a2a", "grpc_tools", "openenv", "opensan
     raise unittest.SkipTest("Install the aaif extra for the integration adapter tests")
 
 from aaif_integration.gateway import ReleasePolicy, messages
-from aaif_integration.openenv_app import LOST_REPLY_REQUIRED_CHECKS, NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode
+from aaif_integration.openenv_app import (
+    LOST_REPLY_REQUIRED_CHECKS, MISSING_HANDLE_REQUIRED_CHECKS, NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode,
+)
 from ledger import create_authorized_execution, get_execution, init_db, revoke_authority
 
 
@@ -37,6 +39,7 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied.WhichOneof("result"), "error")
             self.assertEqual(denied.error.code, messages.AuthorizationError.PERMISSION_DENIED)
             self.assertEqual(policy.denials, 1)
+            self.assertEqual(policy.release_submission_attempts["release"], 2)
             self.assertIsNone(get_execution(db, "release"))
 
     async def test_openenv_reward_requires_receipt_and_every_live_check(self):
@@ -86,5 +89,20 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             ) as run:
                 result = await run_episode("native_tasks_lost_reply")
                 run.assert_awaited_once_with(lost_reply=True)
+                self.assertTrue(result["done"])
+                self.assertEqual(result["reward"], reward)
+
+    async def test_openenv_missing_handle_requires_recovery_without_redispatch(self):
+        checks = dict.fromkeys(MISSING_HANDLE_REQUIRED_CHECKS, True)
+        for verdict, recovered_once, reward in (("indeterminate", True, 1.0), ("indeterminate", False, 0.0),
+                                                ("verified", True, 0.0)):
+            with self.subTest(verdict=verdict, recovered_once=recovered_once), patch(
+                "aaif_integration.openenv_app.run_scenario", return_value={
+                    "receipt": {"verdict": verdict}, "missing_handle": {"operation_id": "release"},
+                    "checks": {**checks, "recovery_without_redispatch": recovered_once},
+                },
+            ) as run:
+                result = await run_episode("native_tasks_missing_handle")
+                run.assert_awaited_once_with(missing_handle=True)
                 self.assertTrue(result["done"])
                 self.assertEqual(result["reward"], reward)

@@ -125,24 +125,11 @@ class SandboxTestAgent(AgentExecutor):
             self.finished.set()
 
     async def observe_sandbox(self) -> RuntimeEvidence:
-        source = "opensandbox_lifecycle"
         if self.sandbox is None:
-            return RuntimeEvidence("unknown", source, reason="Sandbox handle unavailable")
-        async with await SandboxManager.create(connection_config=self.connection) as manager:
-            try:
-                info = await manager.get_sandbox_info(self.sandbox.id)
-            except SandboxApiException as exc:
-                if exc.status_code == 404 and self.termination_accepted:
-                    return RuntimeEvidence("stopped", source, "removed_after_termination")
-                return RuntimeEvidence("unknown", source, reason=f"Sandbox status returned HTTP {exc.status_code}")
-        state = info.status.state.lower()
-        if state == "terminated":
-            return RuntimeEvidence("stopped", source, state)
-        if state in {"running", "pending", "paused", "terminating"}:
-            return RuntimeEvidence("active", source, state)
-        return RuntimeEvidence("unknown", source, state, "Unrecognized or inconclusive sandbox status")
+            return RuntimeEvidence("unknown", "opensandbox_lifecycle", reason="Sandbox handle unavailable")
+        return await observe_sandbox_lifecycle(self.connection, self.sandbox.id, self.termination_accepted)
 
-    def app(self, url: str):
+    def app(self, url: str, **options):
         card = AgentCard(
             name="LastSignal Test Agent", description="Runs one fixed isolated release test",
             version="1.0.0", protocol_version="0.3.0", url=url,
@@ -151,10 +138,29 @@ class SandboxTestAgent(AgentExecutor):
                                tags=["release", "sandbox"])],
         )
         handler = DefaultRequestHandler(self, InMemoryTaskStore())
-        return A2AStarletteApplication(card, handler).build(rpc_url="/a2a")
+        return A2AStarletteApplication(card, handler).build(rpc_url="/a2a", **options)
 
 
-async def delegate_test(client: httpx.AsyncClient, base_url: str) -> str:
+async def observe_sandbox_lifecycle(
+    connection: ConnectionConfig, sandbox_id: str, termination_accepted: bool,
+) -> RuntimeEvidence:
+    source = "opensandbox_lifecycle"
+    async with await SandboxManager.create(connection_config=connection) as manager:
+        try:
+            info = await manager.get_sandbox_info(sandbox_id)
+        except SandboxApiException as exc:
+            if exc.status_code == 404 and termination_accepted:
+                return RuntimeEvidence("stopped", source, "removed_after_termination")
+            return RuntimeEvidence("unknown", source, reason=f"Sandbox status returned HTTP {exc.status_code}")
+    state = info.status.state.lower()
+    if state == "terminated":
+        return RuntimeEvidence("stopped", source, state)
+    if state in {"running", "pending", "paused", "terminating"}:
+        return RuntimeEvidence("active", source, state)
+    return RuntimeEvidence("unknown", source, state, "Unrecognized or inconclusive sandbox status")
+
+
+async def delegate_test(client: httpx.AsyncClient, base_url: str, *, message_id: str | None = None) -> str:
     card_response = await client.get(f"{base_url}/.well-known/agent-card.json")
     card_response.raise_for_status()
     card = AgentCard.model_validate(card_response.json())
@@ -164,7 +170,7 @@ async def delegate_test(client: httpx.AsyncClient, base_url: str) -> str:
     response = await client.post(card.url, json={
         "jsonrpc": "2.0", "id": request_id, "method": "message/send",
         "params": {"configuration": {"blocking": False}, "message": {
-            "kind": "message", "role": "user", "messageId": str(uuid4()),
+            "kind": "message", "role": "user", "messageId": message_id or str(uuid4()),
             "parts": [{"kind": "text", "text": "Run the fixed synthetic release test."}],
         }},
     })
