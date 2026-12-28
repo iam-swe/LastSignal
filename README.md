@@ -442,6 +442,33 @@ resending cancellation. The controller's native-settlement record and the
 full workflow Stop Receipt have distinct scopes. The receipt also checks the
 A2A executor, sandbox, model work, and effects.
 
+#### Replay the controller crash through federated agentgateway
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_federated_stop_controller_crash --trace federated-controller-crash.json
+```
+
+This variant keeps all ten AAIF projects and puts two native MCP owners
+behind one agentgateway route. The owners run separate workers and ledgers.
+Both issue the same opaque owner-local ID, so the target name is what makes
+their gateway handles distinct. The unrelated task is running at its own
+closed write gate when the controller crashes.
+
+The replacement controller resumes the accepted Stop using the configured
+`release-tasks` owner. Its lookup returns the owner-local ID. The client
+qualifies that ID as `release-tasks+<id>` before sending native `tasks/cancel`.
+Agentgateway strips the prefix and forwards the call only to that owner.
+The admission guardrail uses the selected backend's ledger to validate its
+execution grants. [Agentgateway task routing](https://agentgateway.dev/docs/standalone/latest/documentation/mcp/spec-compatibility/#mcp-tasks)
+
+OpenEnv requires a `verified` Stop Receipt, one target submission, zero
+target writes, and exactly one cancel received by the original owner. The
+other owner receives zero cancels. Its task is still `working` after recovery,
+then reports `completed` after its gate opens. Its own ledger records the
+commit. The two ledgers have independent sequence numbers.
+[Recorded federated run](benchmark-native-federated-stop-controller-crash.json)
+
 ## Phase 5: cancellation verification
 
 ```bash

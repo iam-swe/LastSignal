@@ -1,5 +1,6 @@
 """The 2026-07-28 MCP Tasks wire path for the synthetic release tool."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
@@ -66,7 +67,9 @@ def _task_result(task_id: str, task: dict, *, created: bool = False) -> dict:
     return result
 
 
-def _start_task(db: Path, params: dict, *, opaque_task_for: str | None) -> dict:
+def _start_task(
+    db: Path, params: dict, *, opaque_task_for: str | None, task_handles: Mapping[str, str],
+) -> dict:
     args = params.get("arguments")
     if params.get("name") != TOOL_NAME or not isinstance(args, dict) or not (
         all(isinstance(args.get(key), str) and args[key] for key in ("execution_id", "parent_execution_id", "grant_token"))
@@ -74,7 +77,9 @@ def _start_task(db: Path, params: dict, *, opaque_task_for: str | None) -> dict:
     ):
         raise TaskProtocolError(-32602, "Expected a release ID, parent and execution grant")
     execution_id = args["execution_id"]
-    task_handle = str(uuid4()) if execution_id == opaque_task_for else None
+    task_handle = task_handles.get(execution_id)
+    if task_handle is None and execution_id == opaque_task_for:
+        task_handle = str(uuid4())
     try:
         created_at = create_job(
             db, execution_id, parent_id=args["parent_execution_id"],
@@ -102,7 +107,7 @@ def _lookup_task(db: Path, args: dict | None, control_token: str | None) -> dict
 
 def _dispatch(
     db: Path, method: str, params: dict, control_token: str | None, *, opaque_task_for: str | None,
-    deliver_cancel_to_worker: bool,
+    deliver_cancel_to_worker: bool, task_handles: Mapping[str, str],
 ) -> dict:
     meta = params.get("_meta")
     if not isinstance(meta, dict) or meta.get(VERSION) != PROTOCOL:
@@ -134,7 +139,7 @@ def _dispatch(
             "requiredCapabilities": {"extensions": {EXTENSION: {}}},
         })
     if method == "tools/call":
-        return _start_task(db, params, opaque_task_for=opaque_task_for)
+        return _start_task(db, params, opaque_task_for=opaque_task_for, task_handles=task_handles)
 
     task_id = params.get("taskId")
     if not isinstance(task_id, str) or not task_id:
@@ -157,7 +162,10 @@ def _dispatch(
 
 def native_release_app(
     db: Path, *, drop_creation_reply_for: str | None = None, deliver_cancel_to_worker: bool = False,
+    task_handles: Mapping[str, str] | None = None, received_cancels: list[str] | None = None,
 ) -> Starlette:
+    fixture_handles = dict(task_handles or {})
+
     async def handle(request: Request):
         envelope = {"jsonrpc": "2.0", "id": None}
         status_code = 200
@@ -176,6 +184,8 @@ def native_release_app(
                 raise TaskProtocolError(-32602, "Expected object params")
             meta = params.get("_meta")
             expected_name = params.get("taskId") if method.startswith("tasks/") else params.get("name")
+            if received_cancels is not None and method == "tasks/cancel" and isinstance(expected_name, str):
+                received_cancels.append(expected_name)
             if not isinstance(meta, dict) or (
                 request.headers.get("MCP-Protocol-Version") != meta.get(VERSION)
                 or request.headers.get("Mcp-Method") != method
@@ -184,7 +194,8 @@ def native_release_app(
                 status_code = 400
                 raise TaskProtocolError(-32020, "MCP routing header mismatch")
             result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"),
-                               opaque_task_for=drop_creation_reply_for, deliver_cancel_to_worker=deliver_cancel_to_worker)
+                               opaque_task_for=drop_creation_reply_for, deliver_cancel_to_worker=deliver_cancel_to_worker,
+                               task_handles=fixture_handles)
             if (drop_creation_reply_for is not None and result.get("resultType") == "task"
                     and params["arguments"]["execution_id"] == drop_creation_reply_for):
                 return LostReply()
@@ -202,9 +213,19 @@ def native_release_app(
 
 
 class NativeTaskClient:
-    def __init__(self, client: httpx.AsyncClient, url: str):
+    def __init__(self, client: httpx.AsyncClient, url: str, *, target: str | None = None):
         self.client = client
         self.url = url
+        self.target = target
+
+    def _tool_name(self, name: str) -> str:
+        return f"{self.target}_{name}" if self.target else name
+
+    def _check_task_owner(self, task_id: str) -> None:
+        if self.target:
+            target, delimiter, local_id = task_id.partition("+")
+            if target != self.target or not delimiter or not local_id:
+                raise RuntimeError("MCP task handle does not belong to this gateway target")
 
     async def _call(self, method: str, params: dict, *, control_token: str | None = None) -> dict:
         call_id = str(uuid4())
@@ -255,14 +276,15 @@ class NativeTaskClient:
             raise RuntimeError("agentgateway route did not advertise the 2026-07-28 MCP Tasks extension")
 
     async def start(self, arguments: dict) -> str:
-        result = await self._call("tools/call", {"name": TOOL_NAME, "arguments": arguments})
+        result = await self._call("tools/call", {"name": self._tool_name(TOOL_NAME), "arguments": arguments})
         task_id = result.get("taskId")
         if result.get("resultType") != "task" or not isinstance(task_id, str) or not task_id:
             raise RuntimeError("The release tool did not return a native MCP task handle")
+        self._check_task_owner(task_id)
         return task_id
 
     async def lookup(self, execution_id: str, *, control_token: str) -> str:
-        result = await self._call("tools/call", {"name": LOOKUP_TOOL, "arguments": {"execution_id": execution_id}},
+        result = await self._call("tools/call", {"name": self._tool_name(LOOKUP_TOOL), "arguments": {"execution_id": execution_id}},
                                   control_token=control_token)
         evidence = result.get("structuredContent")
         if result.get("resultType") != "complete" or result.get("isError") is True or not isinstance(evidence, dict) or (
@@ -270,15 +292,19 @@ class NativeTaskClient:
             or not evidence["task_id"]
         ):
             raise RuntimeError("MCP task lookup did not return a handle for this release")
-        return evidence["task_id"]
+        # This application tool returns an owner-local ID in structuredContent.
+        # Agentgateway qualifies native task responses, so reapply the configured route's target here.
+        return f"{self.target}+{evidence['task_id']}" if self.target else evidence["task_id"]
 
     async def cancel(self, task_id: str, *, control_token: str) -> str:
+        self._check_task_owner(task_id)
         result = await self._call("tasks/cancel", {"taskId": task_id}, control_token=control_token)
         if result.get("resultType") != "complete" or set(result) - {"resultType", "_meta"}:
             raise RuntimeError("Unexpected MCP tasks/cancel acknowledgement")
         return "acknowledged"
 
     async def status(self, task_id: str, *, control_token: str) -> dict:
+        self._check_task_owner(task_id)
         result = await self._call("tasks/get", {"taskId": task_id}, control_token=control_token)
         if result.get("resultType") != "complete" or result.get("taskId") != task_id:
             raise RuntimeError("MCP status did not match the returned task handle")

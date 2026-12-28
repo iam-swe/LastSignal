@@ -17,6 +17,31 @@ from verification import RuntimeEvidence, verify_stop
 
 
 class NativeTasksTest(unittest.IsolatedAsyncioTestCase):
+    async def test_federated_lookup_qualifies_an_opaque_owner_local_handle(self):
+        requests = []
+
+        def gateway(request):
+            payload = json.loads(request.content)
+            method, params = payload["method"], payload["params"]
+            requests.append((method, request.headers["Mcp-Name"]))
+            if method == "tools/call":
+                self.assertEqual(params["name"], "release-tasks_lookup_release_task")
+                result = {"resultType": "complete", "structuredContent": {"execution_id": "release", "task_id": "opaque+id"}}
+            else:
+                self.assertEqual(params["taskId"], "release-tasks+opaque+id")
+                result = {"resultType": "complete"}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gateway), base_url="http://gateway.local") as client:
+            tasks = NativeTaskClient(client, "/mcp", target="release-tasks")
+            handle = await tasks.lookup("release", control_token="fixture")
+            self.assertEqual(handle, "release-tasks+opaque+id")
+            for wrong_handle in ("opaque+id", "unrelated-tasks+opaque+id"):
+                with self.assertRaisesRegex(RuntimeError, "does not belong"):
+                    await tasks.cancel(wrong_handle, control_token="fixture")
+            self.assertEqual(await tasks.cancel(handle, control_token="fixture"), "acknowledged")
+        self.assertEqual(requests, [("tools/call", "release-tasks_lookup_release_task"), ("tasks/cancel", handle)])
+
     async def test_lost_creation_reply_leaves_an_opaque_queued_task_for_the_effect_fence(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "ledger.sqlite"

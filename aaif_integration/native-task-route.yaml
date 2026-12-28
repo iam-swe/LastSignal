@@ -7,5 +7,6 @@ $task_authorization
   backends:
   - mcp:
       targets:
-      - name: release-tasks
+      - name: $native_target
         mcp: {host: "http://127.0.0.1:$native_port/mcp"}
+$peer_target

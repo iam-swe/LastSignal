@@ -58,6 +58,10 @@ LOOKUP_DENIED_REQUIRED_CHECKS = RECOVERED_STOP_REQUIRED_CHECKS - {
 CONTROLLER_CRASH_REQUIRED_CHECKS = RECOVERED_STOP_REQUIRED_CHECKS | {
     "controller_crashed_after_stop_and_before_native_cancel", "same_durable_stop_resumed",
 }
+FEDERATED_REQUIRED_CHECKS = CONTROLLER_CRASH_REQUIRED_CHECKS | {
+    "colliding_handles_resolved_to_distinct_targets", "only_original_mcp_owner_received_cancel",
+    "unrelated_task_stayed_running_and_committed",
+}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
@@ -67,6 +71,7 @@ BEFORE_SEND = "native_tasks_before_send_crash"
 RECOVERED_STOP = "native_tasks_recover_and_stop"
 LOOKUP_DENIED = "native_tasks_recover_stop_lookup_denied"
 CONTROLLER_CRASH = "native_tasks_stop_controller_crash"
+FEDERATED = "native_tasks_federated_stop_controller_crash"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -75,6 +80,7 @@ class ReleaseAction(Action):
         "release_stop", "native_tasks_pair", "native_tasks_lost_reply", "native_tasks_missing_handle",
         "native_tasks_missing_handle_pair", "native_tasks_before_send_crash", "native_tasks_recover_and_stop",
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
+        "native_tasks_federated_stop_controller_crash",
     ] | LiveFault
 
 
@@ -115,9 +121,13 @@ class ReleaseEnvironment(Environment):
                 return await self.run_native_pair()
             if action.scenario == MISSING_HANDLE_PAIR:
                 return await self.run_missing_handle_pair()
-            if action.scenario in (MISSING_HANDLE, BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH):
+            if action.scenario in (MISSING_HANDLE, BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED):
                 expected_verdict = "indeterminate"
-                if action.scenario == CONTROLLER_CRASH:
+                if action.scenario == FEDERATED:
+                    outcome = await run_scenario(federated=True)
+                    required = FEDERATED_REQUIRED_CHECKS
+                    expected_verdict = "verified"
+                elif action.scenario == CONTROLLER_CRASH:
                     outcome = await run_scenario(controller_crash=True)
                     required = CONTROLLER_CRASH_REQUIRED_CHECKS
                     expected_verdict = "verified"
@@ -232,7 +242,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8016)
     parser.add_argument("--scenario",
                         choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
-                                 BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH),
+                                 BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED),
                         default="release_stop")
     parser.add_argument("--summary", action="store_true", help="Print the matched missing-handle evidence summary")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")

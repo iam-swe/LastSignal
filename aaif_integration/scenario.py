@@ -49,6 +49,8 @@ LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"
 PAIRED_RELEASE_ID = "release-native-mcp-pair"
 LOST_REPLY_RELEASE_ID = "release-native-lost-reply"
 MISSING_HANDLE_RELEASE_ID = "release-native-missing-handle"
+NATIVE_RELEASE_TARGET = "release-tasks"
+UNRELATED_RELEASE_TARGET = "unrelated-tasks"
 MASK_TASK_STATUS = """    mcpAuthorization:
       rules:
       - deny: 'mcp.methodName == "tasks/get"'"""
@@ -131,10 +133,11 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
 
 
 async def recover_stop_after_controller_crash(
-    stack, directory: Path, db: Path, *, root_id: str, control_token: str, tasks_url: str, release_id: str,
+    stack, directory: Path, db: Path, *, root_id: str, control_token: str, tasks: NativeTaskClient, release_id: str,
 ) -> dict:
     env = {**os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_STOP_ROOT": root_id,
-           "LASTSIGNAL_STOP_CONTROL_TOKEN": control_token, "LASTSIGNAL_STOP_TASKS_URL": tasks_url}
+           "LASTSIGNAL_STOP_CONTROL_TOKEN": control_token, "LASTSIGNAL_STOP_TASKS_URL": tasks.url,
+           "LASTSIGNAL_STOP_MCP_TARGET": tasks.target or ""}
     command = [sys.executable, "-m", "aaif_integration.stop_controller"]
     original = await launch(stack, directory, "stop-original", [*command, "--accept", "--pause-after-accept"], env=env)
     await eventually(lambda: read_workflow_stop(db, root_id, control_token=control_token) is not None
@@ -170,8 +173,10 @@ async def recover_stop_after_controller_crash(
 async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
     missing_handle: bool = False, before_send: bool = False, recover_handle: bool = False, lookup_denied: bool = False,
-    controller_crash: bool = False,
+    controller_crash: bool = False, federated: bool = False,
 ) -> dict:
+    if federated:
+        controller_crash = True
     if controller_crash:
         if lookup_denied:
             raise ValueError("The controller crash schedule requires the handle lookup route")
@@ -200,7 +205,10 @@ async def run_scenario(
         db = directory / "evidence.sqlite"
         init_db(db)
         authority = create_authorized_execution(db, ttl_seconds=600)
-        unrelated = create_authorized_execution(db, ttl_seconds=600)
+        unrelated_db = directory / "unrelated-evidence.sqlite" if federated else db
+        if federated:
+            init_db(unrelated_db)
+        unrelated = create_authorized_execution(unrelated_db, ttl_seconds=600)
         root_id = authority.execution.execution_id
         transition_execution(db, root_id, "running")
         agent = create_execution(db, kind="test_agent", parent_id=root_id, grant=authority.grant)
@@ -227,23 +235,42 @@ async def run_scenario(
         route_token = secrets.token_hex(16)
         native_route = ""
         native_tasks = None
+        target_databases = None
         if native:
             listener = stack.enter_context(new_listener())
             native_port = listener.getsockname()[1]
             drop_creation_reply = missing_handle and not before_send
-            app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
-                                     deliver_cancel_to_worker=recover_handle)
-            await stack.enter_async_context(serve(app, listener))
+            local_handles = None
+            target_cancels: list[str] = []
+            peer_target = ""
+            tasks_url = f"{local_url(gateway_port)}/tasks-{route_token}"
             task_http = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=20))
-            native_tasks = NativeTaskClient(task_http, f"{local_url(gateway_port)}/tasks-{route_token}")
+            if federated:
+                # Each owner allocates its own IDs. Force a collision across the two stores.
+                shared_handle = str(uuid4())
+                local_handles = {running_id: shared_handle}
+                unrelated_cancels: list[str] = []
+                peer_listener = stack.enter_context(new_listener())
+                peer_url = local_url(peer_listener.getsockname()[1])
+                peer_app = native_release_app(unrelated_db, deliver_cancel_to_worker=True,
+                                              task_handles={other_id: shared_handle}, received_cancels=unrelated_cancels)
+                await stack.enter_async_context(serve(peer_app, peer_listener))
+                unrelated_tasks = NativeTaskClient(task_http, tasks_url, target=UNRELATED_RELEASE_TARGET)
+                peer_target = f'      - name: {UNRELATED_RELEASE_TARGET}\n        mcp: {{host: "{peer_url}/mcp"}}'
+                target_databases = {"lastsignal": db, NATIVE_RELEASE_TARGET: db, UNRELATED_RELEASE_TARGET: unrelated_db}
+            app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
+                                     deliver_cancel_to_worker=recover_handle, task_handles=local_handles,
+                                     received_cancels=target_cancels if federated else None)
+            await stack.enter_async_context(serve(app, listener))
+            native_tasks = NativeTaskClient(task_http, tasks_url, target=NATIVE_RELEASE_TARGET if federated else None)
             task_authorization = ""
             if lost_reply:
                 task_authorization = MASK_TASK_STATUS
             elif lookup_denied:
                 task_authorization = DENY_HANDLE_LOOKUP
             native_route = Template((CONFIG / "native-task-route.yaml").read_text()).substitute(
-                route_token=route_token, native_port=native_port,
-                task_authorization=task_authorization,
+                route_token=route_token, native_port=native_port, native_target=NATIVE_RELEASE_TARGET,
+                task_authorization=task_authorization, peer_target=peer_target,
             ).rstrip()
 
         async def submit_native_release(_message_id: str) -> str:
@@ -296,13 +323,13 @@ async def run_scenario(
                          env=destination_env, port=destination_port)
             worker_env.update(LASTSIGNAL_DESTINATION_OPERATION=running_id, LASTSIGNAL_DESTINATION_URL=destination_url,
                               LASTSIGNAL_DESTINATION_WRITE_TOKEN=write_token)
-        async def start_worker():
-            job_count = "1" if before_send else "2"
+        async def start_worker(*, worker_db: Path = db, name: str = "worker"):
+            job_count = "1" if before_send or federated else "2"
             command = [sys.executable, str(ROOT / "worker.py"), "--jobs", job_count]
-            return await launch(stack, directory, "worker", command, env=worker_env)
+            return await launch(stack, directory, name, command, env={**worker_env, "LASTSIGNAL_DB": str(worker_db)})
 
         worker = None if missing_handle else await start_worker()
-        grpc_server, policy_port, policy = await start_policy(db)
+        grpc_server, policy_port, policy = await start_policy(db, target_databases=target_databases)
         stack.push_async_callback(grpc_server.stop, 0)
         gateway_config = configure(
             directory, "agentgateway.yaml", gateway_port=gateway_port, policy_port=policy_port,
@@ -325,11 +352,13 @@ async def run_scenario(
         ], port=router_port)
         router = local_url(router_port)
 
-        async def submit_unrelated_release() -> None:
+        async def submit_unrelated_release() -> str | None:
+            args = release_arguments(other_id, unrelated.execution.execution_id, unrelated.grant)
+            if federated:
+                return await unrelated_tasks.start(args)
             async with mcp_session(mcp_url) as session:
-                await tool_output(session, "start_release", release_arguments(
-                    other_id, unrelated.execution.execution_id, unrelated.grant
-                ))
+                await tool_output(session, "start_release", args)
+            return None
 
         if not native:
             async with mcp_session(mcp_url) as session:
@@ -353,6 +382,7 @@ async def run_scenario(
                     "LASTSIGNAL_DELEGATE_EXECUTION": agent.execution_id, "LASTSIGNAL_SANDBOX_EXECUTION": sandbox.execution_id,
                     "LASTSIGNAL_SANDBOX_DOMAIN": f"127.0.0.1:{sandbox_port}", "LASTSIGNAL_SANDBOX_KEY": sandbox_key,
                     "LASTSIGNAL_DELEGATE_OPERATION": running_id, "LASTSIGNAL_DELEGATE_MCP_URL": native_tasks.url,
+                    "LASTSIGNAL_DELEGATE_MCP_TARGET": native_tasks.target or "",
                     "LASTSIGNAL_DELEGATE_EPOCH": str(authority.grant.epoch), "LASTSIGNAL_DELEGATE_GRANT": authority.grant.token,
                     "LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND": "1" if before_send else "0",
                 }
@@ -406,7 +436,10 @@ async def run_scenario(
                     await eventually(lambda: get_state(db, running_id) == "running" or worker.poll() is not None)
                     if get_state(db, running_id) != "running":
                         raise RuntimeError("Expected the original release to be running at its closed effect gate")
-                await submit_unrelated_release()
+                unrelated_handle = await submit_unrelated_release()
+                if federated:
+                    unrelated_worker = await start_worker(worker_db=unrelated_db, name="unrelated-worker")
+                    await eventually(lambda: get_state(unrelated_db, other_id) == "running")
             else:
                 task_id = await delegate_test(client, a2a_base)
                 await asyncio.wait_for(test_agent.ready.wait(), timeout=125)
@@ -508,7 +541,7 @@ async def run_scenario(
                 if controller_crash:
                     stop_recovery = await recover_stop_after_controller_crash(
                         stack, directory, db, root_id=root_id, control_token=authority.control_token,
-                        tasks_url=native_tasks.url, release_id=running_id,
+                        tasks=native_tasks, release_id=running_id,
                     )
                     revoked_seq = stop_recovery["resumed_stop"]["revoked_seq"]
                     release_control = stop_recovery["release_control"]
@@ -590,10 +623,17 @@ async def run_scenario(
                     worker = await start_worker()
                 if not lost_reply and not before_send and not recover_handle:
                     release_test_gate(db, running_id)
-                release_test_gate(db, other_id)
+                if federated:
+                    unrelated_at_recovery = await unrelated_tasks.status(unrelated_handle, control_token=unrelated.control_token)
+                release_test_gate(unrelated_db, other_id)
                 await eventually(lambda: worker.poll() is not None)
                 if worker.returncode != 0:
-                    raise RuntimeError("The shared release worker exited unsuccessfully")
+                    raise RuntimeError("The release worker exited unsuccessfully")
+                if federated:
+                    await eventually(lambda: unrelated_worker.poll() is not None)
+                    if unrelated_worker.returncode != 0:
+                        raise RuntimeError("The unrelated release worker exited unsuccessfully")
+                    unrelated_terminal = await unrelated_tasks.status(unrelated_handle, control_token=unrelated.control_token)
 
                 async def observe_controller(_execution):
                     return observe_local_task(controller)
@@ -863,7 +903,7 @@ async def run_scenario(
                         "queued_before_worker_start": queued_before_worker_start, "local_stop_seq": stop,
                         "revocation_seq": revoked_seq, "denial_seq": denial, "release_outcome": target_state,
                         "protected_commit_seq": commit,
-                        "unrelated_commit_seq": effect_seq(db, other_id), "events": events,
+                        "unrelated_commit_seq": effect_seq(unrelated_db, other_id), "events": events,
                     }}
                     if recover_handle:
                         experiment["missing_handle"]["recovered_stop"] = {
@@ -875,6 +915,33 @@ async def run_scenario(
                         }
                     if controller_crash:
                         experiment["missing_handle"]["controller_crash_recovery"] = stop_recovery
+                    if federated:
+                        unrelated_commit = effect_seq(unrelated_db, other_id)
+                        unrelated_result = unrelated_terminal.get("result", {})
+                        outcome_checks.update({
+                            "colliding_handles_resolved_to_distinct_targets": (
+                                release_task_id == f"{NATIVE_RELEASE_TARGET}+{shared_handle}"
+                                and unrelated_handle == f"{UNRELATED_RELEASE_TARGET}+{shared_handle}"
+                            ),
+                            "only_original_mcp_owner_received_cancel": target_cancels == [shared_handle] and not unrelated_cancels,
+                            "unrelated_task_stayed_running_and_committed": (
+                                unrelated_at_recovery["status"] == "working" and unrelated_at_recovery["statusMessage"] == "running"
+                                and unrelated_terminal["status"] == "completed" and unrelated_result.get("isError") is False
+                                and unrelated_commit is not None and unrelated_result.get("structuredContent") == {
+                                    "execution_id": other_id, "state": "committed", "commit_seq": unrelated_commit,
+                                } and policy.release_submission_attempts[other_id] == 1
+                            ),
+                        })
+                        experiment["missing_handle"]["federation"] = {
+                            "shared_owner_local_handle": shared_handle,
+                            "target": {"owner": NATIVE_RELEASE_TARGET, "task_handle": release_task_id,
+                                       "received_cancel_ids": target_cancels},
+                            "unrelated": {"owner": UNRELATED_RELEASE_TARGET, "operation_id": other_id,
+                                          "task_handle": unrelated_handle, "received_cancel_ids": unrelated_cancels,
+                                          "status_after_recovery": unrelated_at_recovery["status"],
+                                          "terminal_status": unrelated_terminal["status"], "commit_seq": unrelated_commit,
+                                          "events": observations(unrelated_db, other_id)},
+                        }
                 elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)
@@ -928,7 +995,7 @@ async def run_scenario(
                         "router_fallback_observed": providers.primary_failures > 0 and providers.fallback_streams == 1,
                         "model_stream_disconnect_observed": providers.client_disconnect_observed.is_set(),
                         **outcome_checks,
-                        "unrelated_release_committed": effect_seq(db, other_id) is not None,
+                        "unrelated_release_committed": effect_seq(unrelated_db, other_id) is not None,
                     },
                 }
             finally:

@@ -17,7 +17,8 @@ from opensandbox.config import ConnectionConfig
 
 from aaif_integration.gateway import ReleasePolicy, messages
 from aaif_integration.openenv_app import (
-    BEFORE_SEND_REQUIRED_CHECKS, CONTROLLER_CRASH_REQUIRED_CHECKS, LOOKUP_DENIED_REQUIRED_CHECKS, LOST_REPLY_REQUIRED_CHECKS,
+    BEFORE_SEND_REQUIRED_CHECKS, CONTROLLER_CRASH_REQUIRED_CHECKS, FEDERATED_REQUIRED_CHECKS, LOOKUP_DENIED_REQUIRED_CHECKS,
+    LOST_REPLY_REQUIRED_CHECKS,
     MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS, NATIVE_REQUIRED_CHECKS, RECOVERED_STOP_REQUIRED_CHECKS,
     REQUIRED_CHECKS, run_episode,
 )
@@ -98,6 +99,25 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(policy.denials, 1)
             self.assertEqual(policy.release_submission_attempts["release"], 2)
             self.assertIsNone(get_execution(db, "release"))
+
+    async def test_federated_admission_checks_the_selected_owners_ledger(self):
+        with TemporaryDirectory() as directory:
+            primary = Path(directory) / "primary.sqlite"
+            peer = Path(directory) / "peer.sqlite"
+            init_db(primary)
+            init_db(peer)
+            authority = create_authorized_execution(peer)
+            request_args = json.dumps({"name": "start_release", "arguments": {
+                "execution_id": "release", "parent_execution_id": authority.execution.execution_id,
+                "grant_epoch": authority.grant.epoch, "grant_token": authority.grant.token,
+            }}).encode()
+            policy = ReleasePolicy(primary, target_databases={"primary": primary, "peer": peer})
+            for targets, expected in ((["peer"], "pass"), (["primary"], "error"), ([], "error"),
+                                      (["unknown"], "error"), (["primary", "peer"], "error")):
+                with self.subTest(targets=targets):
+                    request = messages.McpRequest(method="tools/call", mcp_request=request_args, service_names=targets)
+                    result = await policy.CheckRequest(request, None)
+                    self.assertEqual(result.WhichOneof("result"), expected)
 
     async def test_openenv_reward_requires_receipt_and_every_live_check(self):
         good_checks = dict.fromkeys(REQUIRED_CHECKS, True)
@@ -241,4 +261,15 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             }) as run:
                 result = await run_episode("native_tasks_stop_controller_crash")
                 run.assert_awaited_once_with(controller_crash=True)
+                self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)
+
+    async def test_federated_reward_requires_correct_cancel_owner_and_peer_commit(self):
+        for missing in (None, "colliding_handles_resolved_to_distinct_targets", "only_original_mcp_owner_received_cancel",
+                        "unrelated_task_stayed_running_and_committed"):
+            with self.subTest(missing=missing), patch("aaif_integration.openenv_app.run_scenario", return_value={
+                "receipt": {"verdict": "verified"}, "missing_handle": {},
+                "checks": {name: name != missing for name in FEDERATED_REQUIRED_CHECKS},
+            }) as run:
+                result = await run_episode("native_tasks_federated_stop_controller_crash")
+                run.assert_awaited_once_with(federated=True)
                 self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)

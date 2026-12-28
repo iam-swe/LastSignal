@@ -56,7 +56,8 @@ async def run(*, accept: bool, pause_after_accept: bool) -> dict:
             # The integration harness kills this controller at the durable cut.
             await asyncio.Event().wait()
     async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
-        tasks = NativeTaskClient(client, os.environ["LASTSIGNAL_STOP_TASKS_URL"])
+        tasks = NativeTaskClient(client, os.environ["LASTSIGNAL_STOP_TASKS_URL"],
+                                 target=os.environ.get("LASTSIGNAL_STOP_MCP_TARGET") or None)
         return await resume_workflow_stop(db, root_id, tasks, control_token=control_token)
 
 
