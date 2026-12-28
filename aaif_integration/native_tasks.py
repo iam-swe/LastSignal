@@ -1,0 +1,240 @@
+"""The 2026-07-28 MCP Tasks wire path for the synthetic release tool."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+import httpx
+from httpx_sse import EventSource
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from ledger import (
+    AuthorityDenied, ExecutionGrant, create_job, read_native_release_task, request_native_release_cancel,
+)
+
+
+PROTOCOL = "2026-07-28"
+EXTENSION = "io.modelcontextprotocol/tasks"
+VERSION = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+TOOL_NAME = "start_release"
+TOOL_PROPERTIES = {
+    "execution_id": {"type": "string"},
+    "parent_execution_id": {"type": "string"},
+    "grant_token": {"type": "string"},
+    "grant_epoch": {"type": "integer"},
+}
+
+
+class TaskProtocolError(RuntimeError):
+    def __init__(self, code: int, message: str, *, data: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+def _complete_tool(state: str, execution_id: str, commit_seq: int | None = None) -> dict:
+    output = {"execution_id": execution_id, "state": state, "commit_seq": commit_seq}
+    return {
+        "resultType": "complete", "content": [{"type": "text", "text": state}],
+        "structuredContent": output, "isError": state == "authority_denied",
+    }
+
+
+def _task_result(task_id: str, task: dict, *, created: bool = False) -> dict:
+    job_state = task["state"]
+    status = {"queued": "working", "running": "working", "cancelled": "cancelled",
+              "committed": "completed", "authority_denied": "completed",
+              "destination_in_flight": "working", "destination_reply_lost": "failed"}[job_state]
+    result = {
+        "resultType": "task" if created else "complete", "taskId": task_id, "status": status,
+        "statusMessage": job_state, "ttlMs": None,
+        "createdAt": datetime.fromtimestamp(task["created_at"], UTC).isoformat(),
+        "lastUpdatedAt": datetime.fromtimestamp(task["updated_at"], UTC).isoformat(),
+    }
+    if status == "completed" and not created:
+        result["result"] = _complete_tool(job_state, task_id, task["commit_seq"])
+    if status == "failed":
+        result["error"] = {"code": -32603, "message": "Destination reply unavailable"}
+    return result
+
+
+def _start_task(db: Path, params: dict) -> dict:
+    args = params.get("arguments")
+    if params.get("name") != TOOL_NAME or not isinstance(args, dict) or not (
+        all(isinstance(args.get(key), str) and args[key] for key in ("execution_id", "parent_execution_id", "grant_token"))
+        and type(args.get("grant_epoch")) is int
+    ):
+        raise TaskProtocolError(-32602, "Expected a release ID, parent and execution grant")
+    task_id = args["execution_id"]
+    try:
+        created_at = create_job(
+            db, task_id, parent_id=args["parent_execution_id"],
+            grant=ExecutionGrant(args["grant_epoch"], args["grant_token"]), native_task=True,
+        )
+    except (ValueError, sqlite3.IntegrityError):
+        return _complete_tool("authority_denied", task_id)
+    return _task_result(task_id, {"state": "queued", "created_at": created_at, "updated_at": created_at}, created=True)
+
+
+def _dispatch(db: Path, method: str, params: dict, control_token: str | None) -> dict:
+    meta = params.get("_meta")
+    if not isinstance(meta, dict) or meta.get(VERSION) != PROTOCOL:
+        raise TaskProtocolError(-32022, "Unsupported MCP protocol version", data={"supported": [PROTOCOL]})
+    caps = meta.get(CAPABILITIES)
+    if not isinstance(caps, dict):
+        raise TaskProtocolError(-32602, "Missing MCP client capabilities")
+    if method == "server/discover":
+        return {
+            "supportedVersions": [PROTOCOL], "capabilities": {"tools": {}, "extensions": {EXTENSION: {}}},
+            "ttlMs": 0, "cacheScope": "private",
+        }
+    if method == "tools/list":
+        return {"tools": [{
+            "name": TOOL_NAME, "description": "Start the synthetic release as an MCP task.",
+            "inputSchema": {"type": "object", "properties": TOOL_PROPERTIES, "required": list(TOOL_PROPERTIES)},
+        }], "ttlMs": 0, "cacheScope": "private"}
+    if method not in {"tools/call", "tasks/get", "tasks/cancel", "tasks/update"}:
+        raise TaskProtocolError(-32601, "Method not found")
+    extensions = caps.get("extensions")
+    if not isinstance(extensions, dict) or EXTENSION not in extensions:
+        raise TaskProtocolError(-32021, "MCP Tasks is required", data={
+            "requiredCapabilities": {"extensions": {EXTENSION: {}}},
+        })
+    if method == "tools/call":
+        return _start_task(db, params)
+
+    task_id = params.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        raise TaskProtocolError(-32602, "Missing MCP task ID")
+    try:
+        if method == "tasks/cancel":
+            request_native_release_cancel(db, task_id, control_token=control_token)
+            return {}
+        task = read_native_release_task(db, task_id, control_token=control_token)
+    except (AuthorityDenied, ValueError):
+        task = None
+    if task is None:
+        raise TaskProtocolError(-32602, "Unknown MCP task")
+    if method == "tasks/update":
+        if not isinstance(params.get("inputResponses"), dict):
+            raise TaskProtocolError(-32602, "Expected inputResponses")
+        return {}  # The synthetic release never requests input.
+    return _task_result(task_id, task)
+
+
+def native_release_app(db: Path) -> Starlette:
+    async def handle(request: Request) -> JSONResponse:
+        envelope = {"jsonrpc": "2.0", "id": None}
+        status_code = 200
+        try:
+            try:
+                call = await request.json()
+            except ValueError:
+                raise TaskProtocolError(-32700, "Invalid JSON") from None
+            if not isinstance(call, dict) or call.get("jsonrpc") != "2.0" or not (
+                type(call.get("id")) in (str, int) and isinstance(call.get("method"), str)
+            ):
+                raise TaskProtocolError(-32600, "Expected an MCP JSON-RPC request")
+            envelope["id"] = call["id"]
+            method, params = call["method"], call.get("params")
+            if not isinstance(params, dict):
+                raise TaskProtocolError(-32602, "Expected object params")
+            meta = params.get("_meta")
+            expected_name = params.get("taskId") if method.startswith("tasks/") else params.get("name")
+            if not isinstance(meta, dict) or (
+                request.headers.get("MCP-Protocol-Version") != meta.get(VERSION)
+                or request.headers.get("Mcp-Method") != method
+                or expected_name is not None and request.headers.get("Mcp-Name") != expected_name
+            ):
+                status_code = 400
+                raise TaskProtocolError(-32020, "MCP routing header mismatch")
+            result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"))
+            envelope["result"] = {
+                "resultType": "complete", **result,
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "lastsignal-release", "version": "1.0"}},
+            }
+        except TaskProtocolError as exc:
+            envelope["error"] = {"code": exc.code, "message": str(exc)}
+            if exc.data is not None:
+                envelope["error"]["data"] = exc.data
+        return JSONResponse(envelope, status_code=status_code)
+
+    return Starlette(routes=[Route("/mcp", handle, methods=["POST"])])
+
+
+class NativeTaskClient:
+    def __init__(self, client: httpx.AsyncClient, url: str):
+        self.client = client
+        self.url = url
+
+    async def _call(self, method: str, params: dict, *, control_token: str | None = None) -> dict:
+        call_id = str(uuid4())
+        headers = {
+            "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": PROTOCOL, "Mcp-Method": method,
+        }
+        name = params.get("taskId") if method.startswith("tasks/") else params.get("name")
+        if name is not None:
+            headers["Mcp-Name"] = name
+        if control_token is not None:
+            headers["X-LastSignal-Control"] = control_token
+        payload = {**params, "_meta": {
+            VERSION: PROTOCOL, CAPABILITIES: {"extensions": {EXTENSION: {}}},
+            "io.modelcontextprotocol/clientInfo": {"name": "lastsignal-tasks-client", "version": "1.0"},
+        }}
+        response = await self.client.post(self.url, headers=headers, json={
+            "jsonrpc": "2.0", "id": call_id, "method": method, "params": payload,
+        })
+        media_type = response.headers.get("content-type", "").partition(";")[0]
+        try:
+            if media_type == "text/event-stream":
+                reply = None
+                async for event in EventSource(response).aiter_sse():
+                    if event.data:
+                        message = event.json()
+                        if isinstance(message, dict) and message.get("id") == call_id:
+                            reply = message
+                            break
+            else:
+                reply = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Non-JSON MCP response for {method} (HTTP {response.status_code})") from exc
+        if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != call_id:
+            raise RuntimeError(f"Invalid MCP Tasks response for {method} (HTTP {response.status_code})")
+        if "error" in reply:
+            error = reply["error"]
+            raise TaskProtocolError(error["code"], f"{method}: {error['message']}")
+        response.raise_for_status()
+        result = reply.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError(f"MCP result missing for {method}")
+        return result
+
+    async def discover(self) -> None:
+        info = await self._call("server/discover", {})
+        capabilities = info.get("capabilities", {})
+        if PROTOCOL not in info.get("supportedVersions", ()) or EXTENSION not in capabilities.get("extensions", {}):
+            raise RuntimeError("agentgateway route did not advertise the 2026-07-28 MCP Tasks extension")
+
+    async def start(self, arguments: dict) -> str:
+        result = await self._call("tools/call", {"name": TOOL_NAME, "arguments": arguments})
+        task_id = result.get("taskId")
+        if result.get("resultType") != "task" or not isinstance(task_id, str) or not task_id:
+            raise RuntimeError("The release tool did not return a native MCP task handle")
+        return task_id
+
+    async def cancel(self, task_id: str, *, control_token: str) -> str:
+        result = await self._call("tasks/cancel", {"taskId": task_id}, control_token=control_token)
+        if result.get("resultType") != "complete" or set(result) - {"resultType", "_meta"}:
+            raise RuntimeError("Unexpected MCP tasks/cancel acknowledgement")
+        return "acknowledged"
+
+    async def status(self, task_id: str, *, control_token: str) -> dict:
+        result = await self._call("tasks/get", {"taskId": task_id}, control_token=control_token)
+        if result.get("resultType") != "complete" or result.get("taskId") != task_id:
+            raise RuntimeError("MCP status did not match the returned task handle")
+        return result

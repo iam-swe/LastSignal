@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT AND Apache-2.0"
 license-files = ["LICENSE", "LICENSES/agentgateway-Apache-2.0.txt"]
 requires-python = ">=3.12,<3.13"
-dependencies = ["mcp==1.29.0", "httpx==0.28.1"]
+dependencies = ["mcp==1.29.0", "httpx==0.28.1", "httpx-sse==0.4.3"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3.12",
@@ -50,7 +50,7 @@ only-include = [
 only-include = [
     ".goose/skills/lastsignal-release-review/SKILL.md", "AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md",
     "LICENSE", "LICENSES", "README.md", "pyproject.toml", "uv.lock", "tests",
-    "a2a_fixture.py", "aaif_integration", "benchmarks", "cancellation.py", "demo.py", "ledger.py",
+    "a2a_fixture.py", "aaif_integration", "benchmark-native-pair.json", "benchmarks", "cancellation.py", "demo.py", "ledger.py",
     "mcp_server.py", "verification.py", "verify_demo.py", "worker.py",
 ]
 exclude = ["**/__pycache__", "**/*.py[cod]"]

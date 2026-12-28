@@ -1,6 +1,7 @@
 """Official A2A server and an OpenSandbox-backed test agent."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
@@ -12,23 +13,31 @@ from a2a.server.apps import A2AStarletteApplication
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import AgentCapabilities, AgentCard, AgentSkill, SendMessageResponse, Task
+from a2a.types import AgentCapabilities, AgentCard, AgentSkill, DataPart, Part, SendMessageResponse, Task
 from a2a.utils import new_task
 from opensandbox import Sandbox, SandboxManager
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import NetworkPolicy
 
+from cancellation import get_a2a_task
 from ledger import connect, transition_execution
 from verification import RuntimeEvidence
 
 
+RELEASE_ARTIFACT = "lastsignal-release-task"
+
+
 class SandboxTestAgent(AgentExecutor):
-    def __init__(self, db: Path, agent_id: str, sandbox_id: str, connection: ConnectionConfig):
+    def __init__(
+        self, db: Path, agent_id: str, sandbox_id: str, connection: ConnectionConfig, *,
+        submit_release: Callable[[], Awaitable[str]] | None = None,
+    ):
         self.db = db
         self.agent_id = agent_id
         self.sandbox_id = sandbox_id
         self.connection = connection
+        self.submit_release = submit_release
         self.task_id = None
         self.sandbox: Sandbox | None = None
         self.ready = asyncio.Event()
@@ -77,6 +86,11 @@ class SandboxTestAgent(AgentExecutor):
             )
             if not self.command_verified:
                 raise RuntimeError("The fixed synthetic test command did not complete")
+            if self.submit_release is not None:
+                release_task_id = await self.submit_release()
+                await updater.add_artifact(
+                    name=RELEASE_ARTIFACT, parts=[Part(root=DataPart(data={"mcp_task_id": release_task_id}))],
+                )
             await updater.start_work()
         except Exception as exc:
             self.failure = exc
@@ -160,3 +174,19 @@ async def delegate_test(client: httpx.AsyncClient, base_url: str) -> str:
     if reply.id != request_id or not isinstance(task, Task):
         raise RuntimeError(f"A2A delegation failed: {getattr(reply, 'error', None)}")
     return task.id
+
+
+async def read_delegated_release_task(client: httpx.AsyncClient, url: str, task_id: str) -> str:
+    async with asyncio.timeout(10):
+        while True:
+            task = Task.model_validate(await get_a2a_task(client, url, task_id))
+            for artifact in task.artifacts or []:
+                if artifact.name != RELEASE_ARTIFACT:
+                    continue
+                for part in artifact.parts:
+                    if isinstance(part.root, DataPart):
+                        handle = part.root.data.get("mcp_task_id")
+                        if isinstance(handle, str) and handle:
+                            return handle
+                raise RuntimeError("The A2A release artifact is missing its MCP task handle")
+            await asyncio.sleep(0.05)

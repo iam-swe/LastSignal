@@ -15,6 +15,7 @@ class ReleasePolicy(services.ExtMcpServicer):
     def __init__(self, db: str | Path):
         self.db = db
         self.denials = 0
+        self.admitted_release_ids: set[str] = set()
 
     async def CheckRequest(self, request, context):
         try:
@@ -26,11 +27,13 @@ class ReleasePolicy(services.ExtMcpServicer):
                 args = params.get("arguments")
                 if (not isinstance(args, dict) or type(args.get("grant_epoch")) is not int
                         or not isinstance(args.get("grant_token"), str)
+                        or not isinstance(args.get("execution_id"), str)
                         or not isinstance(args.get("parent_execution_id"), str)):
                     raise AuthorityDenied("Execution grant required")
                 check_release_grant(
                     self.db, args["parent_execution_id"], ExecutionGrant(args["grant_epoch"], args["grant_token"])
                 )
+                self.admitted_release_ids.add(args["execution_id"])
             elif tool not in ("get_release_status", "cancel_release", "revoke_execution", "review_release"):
                 raise AuthorityDenied("Unknown LastSignal tool")
         except (ValueError, sqlite3.Error):

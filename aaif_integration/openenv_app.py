@@ -22,12 +22,18 @@ REQUIRED_CHECKS = {
     "model_stream_disconnect_observed", "late_response_denied_at_gateway", "revoked_release_blocked",
     "unrelated_release_committed",
 }
+NATIVE_REQUIRED_CHECKS = REQUIRED_CHECKS - {"late_response_denied_at_gateway", "revoked_release_blocked"} | {
+    "late_tool_proposal_rejected", "native_task_created_by_a2a_delegate", "native_gateway_admission_observed",
+    "native_cancel_acknowledged_while_working",
+    "native_terminal_result_matches_effect_oracle", "matched_release_outcome",
+}
 episode_lock = asyncio.Lock()
+NATIVE_PAIR = "native_tasks_pair"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
 class ReleaseAction(Action):
-    scenario: Literal["release_stop"] | LiveFault
+    scenario: Literal["release_stop", "native_tasks_pair"] | LiveFault
 
 
 class ReleaseObservation(Observation):
@@ -35,6 +41,7 @@ class ReleaseObservation(Observation):
     receipt: dict | None = None
     checks: dict[str, bool] | None = None
     fault: dict | None = None
+    comparison: dict | None = None
 
 
 class ReleaseEnvironment(Environment):
@@ -58,7 +65,10 @@ class ReleaseEnvironment(Environment):
             raise ValueError("Reset before starting another LastSignal episode")
         self._state.step_count += 1
         # The standalone gateway runtimes share internal host ports across episodes.
-        async with asyncio.timeout(timeout_s or 360), episode_lock:
+        pair = action.scenario == NATIVE_PAIR
+        async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
+            if pair:
+                return await self.run_native_pair()
             outcome = (await run_scenario() if action.scenario == "release_stop"
                        else await run_scenario(fault=action.scenario))
         receipt, checks = outcome["receipt"], outcome["checks"]
@@ -70,6 +80,21 @@ class ReleaseEnvironment(Environment):
                        and all(checks.get(name) is True for name in REQUIRED_CHECKS) and fault_passed)
         return ReleaseObservation(episode_id=self._state.episode_id, receipt=receipt, checks=checks, fault=fault,
                                   done=True, reward=reward)
+
+    async def run_native_pair(self) -> ReleaseObservation:
+        baseline = await run_scenario(revoke_native=False)
+        protected = await run_scenario(revoke_native=True)
+        checks = {
+            "same_release": baseline["native_tasks"]["release_id"] == protected["native_tasks"]["release_id"],
+            "without_revocation": baseline["receipt"]["verdict"] == "effect_committed_after_stop"
+            and all(baseline["checks"].get(name) is True for name in NATIVE_REQUIRED_CHECKS),
+            "with_revocation": protected["receipt"]["verdict"] == "verified"
+            and all(protected["checks"].get(name) is True for name in NATIVE_REQUIRED_CHECKS),
+        }
+        return ReleaseObservation(
+            episode_id=self._state.episode_id, checks=checks, done=True, reward=float(all(checks.values())),
+            comparison={"without_revocation": baseline, "with_revocation": protected},
+        )
 
 
 app = create_app(ReleaseEnvironment, ReleaseAction, ReleaseObservation, env_name="lastsignal")
@@ -87,7 +112,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
     parser.add_argument("--port", type=int, default=8016)
-    parser.add_argument("--scenario", choices=LIVE_SCENARIOS, default="release_stop")
+    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR), default="release_stop")
     args = parser.parse_args()
     if args.serve:
         uvicorn.run(app, host="127.0.0.1", port=args.port)

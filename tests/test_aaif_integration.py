@@ -9,7 +9,7 @@ if not all(find_spec(name) for name in ("a2a", "grpc_tools", "openenv", "opensan
     raise unittest.SkipTest("Install the aaif extra for the integration adapter tests")
 
 from aaif_integration.gateway import ReleasePolicy, messages
-from aaif_integration.openenv_app import REQUIRED_CHECKS, run_episode
+from aaif_integration.openenv_app import NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode
 from ledger import create_authorized_execution, get_execution, init_db, revoke_authority
 
 
@@ -53,3 +53,20 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
                     result = await run_episode()
                 self.assertTrue(result["done"])
                 self.assertEqual(result["reward"], expected)
+
+    async def test_openenv_native_pair_scores_the_expected_commit_and_prevention(self):
+        good_checks = dict.fromkeys(NATIVE_REQUIRED_CHECKS, True)
+        baseline = {
+            "receipt": {"verdict": "effect_committed_after_stop"}, "checks": good_checks,
+            "native_tasks": {"release_id": "release"},
+        }
+        protected = {**baseline, "receipt": {"verdict": "verified"}}
+        incomplete = {**protected, "checks": {**good_checks, "native_terminal_result_matches_effect_oracle": False}}
+        for comparison, reward in ((protected, 1.0), (incomplete, 0.0)):
+            with self.subTest(reward=reward), patch("aaif_integration.openenv_app.run_scenario",
+                                                    side_effect=[baseline, comparison]) as run:
+                result = await run_episode("native_tasks_pair")
+                self.assertEqual([call.kwargs for call in run.await_args_list],
+                                 [{"revoke_native": False}, {"revoke_native": True}])
+            self.assertTrue(result["done"])
+            self.assertEqual(result["reward"], reward)

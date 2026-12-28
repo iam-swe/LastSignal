@@ -928,6 +928,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
+    { name = "httpx-sse" },
     { name = "mcp" },
 ]
 
@@ -944,6 +945,7 @@ requires-dist = [
     { name = "a2a-sdk", extras = ["http-server"], marker = "extra == 'aaif'", specifier = "==0.3.26" },
     { name = "grpcio-tools", marker = "extra == 'aaif'", specifier = "==1.86.1" },
     { name = "httpx", specifier = "==0.28.1" },
+    { name = "httpx-sse", specifier = "==0.4.3" },
     { name = "mcp", specifier = "==1.29.0" },
     { name = "openenv-core", marker = "extra == 'aaif'", specifier = "==0.3.0" },
     { name = "opensandbox", marker = "extra == 'aaif'", specifier = "==1.3.1" },

@@ -1,4 +1,4 @@
-"""Run the ten AAIF integrations against one protected synthetic release."""
+"""Run the ten AAIF integrations against a synthetic release."""
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -24,18 +24,20 @@ from cancellation import cancel_a2a_task, cancel_tree
 from demo import ROOT, eventually, free_port, mcp_session, port_open, release_arguments, stop_process, tool_output
 from ledger import (
     check_release_grant, create_authorized_execution, create_execution, effect_seq, get_execution, get_state, init_db,
-    mark_controller_cancelled, release_test_gate, transition_execution,
+    mark_controller_cancelled, observations, release_test_gate, transition_execution,
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
-from aaif_integration.delegation import SandboxTestAgent, delegate_test
+from aaif_integration.delegation import RELEASE_ARTIFACT, SandboxTestAgent, delegate_test, read_delegated_release_task
 from aaif_integration.gateway import start_policy
 from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
+from aaif_integration.native_tasks import EXTENSION, PROTOCOL, NativeTaskClient, native_release_app
 from aaif_integration.prerequisites import TOOLS, executable, sandbox_environment
 
 
 CONFIG = Path(__file__).resolve().parent
 REVIEW_FILES = (Path("AGENTS.md"), Path(".goose/skills/lastsignal-release-review/SKILL.md"))
 LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"]
+PAIRED_RELEASE_ID = "release-native-mcp-pair"
 
 
 def new_listener() -> socket.socket:
@@ -111,7 +113,9 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
         await asyncio.gather(waiter, return_exceptions=True)
 
 
-async def run_scenario(*, fault: LiveFault | None = None) -> dict:
+async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | None = None) -> dict:
+    if fault is not None and revoke_native is not None:
+        raise ValueError("The native Tasks pair has its own fixed cancellation schedule")
     gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
     router_binary = executable("aigw", "LASTSIGNAL_AGENT_ROUTER")
     goose_binary = executable("goose", "LASTSIGNAL_GOOSE")
@@ -132,11 +136,32 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
         model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
         cancel_model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
         goose = create_execution(db, kind="goose_review", parent_id=root_id, grant=authority.grant)
-        running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
+        native = revoke_native is not None
+        if native:
+            running_id, other_id, late_id = PAIRED_RELEASE_ID, "release-unrelated", "release-late-proposal"
+        else:
+            running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
 
         local = {name: stack.enter_context(new_listener()) for name in ("primary", "fallback", "a2a")}
         primary_port, fallback_port, a2a_port = (local[name].getsockname()[1] for name in local)
         mcp_port, gateway_port, router_port, sandbox_port, admin_port = (free_port() for _ in range(5))
+        route_token = secrets.token_hex(16)
+        native_route = ""
+        native_tasks = None
+        if native:
+            listener = stack.enter_context(new_listener())
+            native_port = listener.getsockname()[1]
+            await stack.enter_async_context(serve(native_release_app(db), listener))
+            task_http = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=20))
+            native_tasks = NativeTaskClient(task_http, f"{local_url(gateway_port)}/tasks-{route_token}")
+            native_route = Template((CONFIG / "native-task-route.yaml").read_text()).substitute(
+                route_token=route_token, native_port=native_port,
+            ).rstrip()
+
+        async def submit_native_release() -> str:
+            await native_tasks.discover()
+            return await native_tasks.start(release_arguments(running_id, agent.execution_id, authority.grant))
+
         sandbox_key = secrets.token_urlsafe(24)
         sandbox_config = configure(
             directory, "opensandbox.toml", sandbox_port=sandbox_port, sandbox_key=sandbox_key,
@@ -150,9 +175,11 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
         await stack.enter_async_context(serve(providers.fallback, local["fallback"]))
         a2a_base = local_url(a2a_port)
         a2a_url = f"{a2a_base}/a2a"
-        test_agent = SandboxTestAgent(db, agent.execution_id, sandbox.execution_id, ConnectionConfig(
-            domain=f"127.0.0.1:{sandbox_port}", api_key=sandbox_key, use_server_proxy=True, disable_metrics=True,
-        ))
+        test_agent = SandboxTestAgent(
+            db, agent.execution_id, sandbox.execution_id, ConnectionConfig(
+                domain=f"127.0.0.1:{sandbox_port}", api_key=sandbox_key, use_server_proxy=True, disable_metrics=True,
+            ), submit_release=submit_native_release if native else None,
+        )
         a2a_service = await stack.enter_async_context(AsyncExitStack())
         await a2a_service.enter_async_context(serve(test_agent.app(a2a_url), local["a2a"]))
 
@@ -169,10 +196,9 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
                               env=mcp_env)
         grpc_server, policy_port, policy = await start_policy(db)
         stack.push_async_callback(grpc_server.stop, 0)
-        route_token = secrets.token_hex(16)
         gateway_config = configure(
             directory, "agentgateway.yaml", gateway_port=gateway_port, policy_port=policy_port,
-            mcp_port=mcp_port, route_token=route_token,
+            mcp_port=mcp_port, route_token=route_token, native_task_route=native_route,
         )
         await launch(stack, directory, "agentgateway", [gateway_binary, "-f", str(gateway_config)],
                      port=gateway_port)
@@ -191,14 +217,17 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
         ], port=router_port)
         router = local_url(router_port)
 
-        async with mcp_session(mcp_url) as session:
-            await tool_output(session, "start_release", release_arguments(running_id, root_id, authority.grant))
-        await eventually(lambda: get_state(db, running_id) == "running")
+        async def submit_unrelated_release() -> None:
+            async with mcp_session(mcp_url) as session:
+                await tool_output(session, "start_release", release_arguments(
+                    other_id, unrelated.execution.execution_id, unrelated.grant
+                ))
 
-        async with mcp_session(mcp_url) as session:
-            await tool_output(session, "start_release", release_arguments(
-                other_id, unrelated.execution.execution_id, unrelated.grant
-            ))
+        if not native:
+            async with mcp_session(mcp_url) as session:
+                await tool_output(session, "start_release", release_arguments(running_id, root_id, authority.grant))
+            await eventually(lambda: get_state(db, running_id) == "running")
+            await submit_unrelated_release()
 
         async with mcp_session(review_url) as session:
             available = await session.list_tools()
@@ -213,9 +242,13 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
             task_id = await delegate_test(client, a2a_base)
             await asyncio.wait_for(test_agent.ready.wait(), timeout=125)
             if test_agent.failure:
-                raise RuntimeError(f"OpenSandbox test setup failed: {test_agent.failure}") from test_agent.failure
+                raise RuntimeError(f"A2A release setup failed: {test_agent.failure}") from test_agent.failure
             if task_id != test_agent.task_id or not test_agent.command_verified:
                 raise RuntimeError("A2A task did not run its test in OpenSandbox")
+            if native:
+                release_task_id = await read_delegated_release_task(client, a2a_url, task_id)
+                await eventually(lambda: get_state(db, running_id) == "running")
+                await submit_unrelated_release()
 
             goose_env = {
                 **os.environ, "GOOSE_PATH_ROOT": str(directory / "goose"), "OPENAI_HOST": router,
@@ -256,10 +289,14 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
                 mark_controller_cancelled(db, running_id)
                 transition_execution(db, root_id, "cancelled")
 
-                async with mcp_session(mcp_url) as session:
-                    await tool_output(session, "revoke_execution", {
-                        "root_execution_id": root_id, "control_token": authority.control_token,
-                    })
+                async def revoke() -> int:
+                    async with mcp_session(mcp_url) as session:
+                        result = await tool_output(session, "revoke_execution", {
+                            "root_execution_id": root_id, "control_token": authority.control_token,
+                        })
+                    return result["revoked_seq"]
+
+                revoked_seq = await revoke() if not native else None
                 cancel_stream.cancel()
                 await asyncio.gather(cancel_stream, return_exceptions=True)
                 if not cancel_stream.cancelled():
@@ -285,13 +322,26 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
                             return await cancel_a2a_task(db, execution, faulty_client, a2a_url, task_id=task_id)
                     return await cancel_a2a_task(db, execution, client, a2a_url, task_id=task_id)
 
-                delivered = await cancel_tree(db, root_id, {"test_agent": cancel_agent}, timeout=30)
+                async def cancel_native_release(_execution):
+                    return await native_tasks.cancel(release_task_id, control_token=authority.control_token)
+
+                adapters = {"test_agent": cancel_agent}
+                if native:
+                    adapters["mcp_release"] = cancel_native_release
+                delivered = await cancel_tree(db, root_id, adapters, timeout=30)
                 agent_delivery = next(item for item in delivered if item["kind"] == "test_agent")
                 if fault == "a2a_reply_lost":
                     if not reply_dropped or agent_delivery["delivery"] != "failed":
                         raise RuntimeError(f"Expected a lost A2A cancellation reply: {agent_delivery}")
                 elif agent_delivery.get("response") != "canceled":
                     raise RuntimeError(f"A2A did not confirm cancellation: {delivered}")
+                if native:
+                    native_delivery = next(item for item in delivered if item["kind"] == "mcp_release")
+                    if native_delivery.get("response") != "acknowledged":
+                        raise RuntimeError(f"MCP Tasks cancellation failed: {native_delivery}")
+                    working = await native_tasks.status(release_task_id, control_token=authority.control_token)
+                    if revoke_native:
+                        revoked_seq = await revoke()
                 providers.release_delayed_output.set()
                 proposed_id = await stream
                 transition_execution(db, model.execution_id, "succeeded")
@@ -363,9 +413,52 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
                         "name": fault, "passed": unavailable.verdict == "indeterminate",
                         "receipt": asdict(unavailable),
                     }
+                outcome_checks = {
+                    "late_response_denied_at_gateway": late_denied,
+                    "revoked_release_blocked": effect_seq(db, running_id) is None
+                    and get_state(db, running_id) == "authority_denied",
+                }
+                experiment = {}
+                if native:
+                    terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
+                    events = observations(db, running_id)
+                    sequence = {event["kind"]: event["seq"] for event in events}
+                    commit = effect_seq(db, running_id)
+                    stop = sequence["controller_cancelled"]
+                    terminal_result = terminal.get("result", {})
+                    expected_state = "authority_denied" if revoke_native else "committed"
+                    outcome_checks = {
+                        "late_tool_proposal_rejected": result.isError and get_execution(db, late_id) is None
+                        and policy.denials == int(revoke_native),
+                        "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
+                        "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
+                        "native_cancel_acknowledged_while_working": working["status"] == "working"
+                        and stop < sequence["mcp_task_cancel_received"] < sequence["test_gate_released"]
+                        and "cancellation_acknowledged" not in sequence,
+                        "native_terminal_result_matches_effect_oracle": terminal["status"] == "completed"
+                        and terminal_result.get("structuredContent") == {
+                            "execution_id": running_id, "state": expected_state, "commit_seq": commit,
+                        } and terminal_result.get("isError") is revoke_native,
+                        "matched_release_outcome": (
+                            revoked_seq is not None and commit is None
+                            and sequence["mcp_task_cancel_received"] < revoked_seq < sequence["effect_denied"]
+                            if revoke_native else revoked_seq is None and commit is not None and stop < commit
+                        ),
+                    }
+                    experiment = {"native_tasks": {
+                        "protocol_version": PROTOCOL, "extension": EXTENSION, "release_id": running_id,
+                        "a2a_task_id": task_id, "a2a_execution_id": agent.execution_id,
+                        "mcp_task_id": release_task_id, "a2a_handle_artifact": RELEASE_ARTIFACT,
+                        "a2a_cancel_state": agent_delivery["response"],
+                        "mcp_cancel_reply": native_delivery["response"], "status_after_cancel": working["status"],
+                        "mcp_terminal_status": terminal["status"], "release_outcome": get_state(db, running_id),
+                        "local_stop_seq": stop, "revocation_seq": revoked_seq, "effect_commit_seq": commit,
+                        "unrelated_effect_commit_seq": effect_seq(db, other_id), "events": events,
+                    }}
                 return {
                     "receipt": asdict(receipt),
                     **({"fault": fault_evidence} if fault_evidence is not None else {}),
+                    **experiment,
                     "checks": {
                         "goose_reviewed_via_mcp": providers.reviewed_release,
                         "agents_md_observed": providers.project_context_seen,
@@ -376,9 +469,7 @@ async def run_scenario(*, fault: LiveFault | None = None) -> dict:
                         "review_control_denied": restricted.isError,
                         "router_fallback_observed": providers.primary_failures > 0 and providers.fallback_streams == 1,
                         "model_stream_disconnect_observed": providers.client_disconnect_observed.is_set(),
-                        "late_response_denied_at_gateway": late_denied,
-                        "revoked_release_blocked": effect_seq(db, running_id) is None
-                        and get_state(db, running_id) == "authority_denied",
+                        **outcome_checks,
                         "unrelated_release_committed": effect_seq(db, other_id) is not None,
                     },
                 }

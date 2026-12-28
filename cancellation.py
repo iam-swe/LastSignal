@@ -46,7 +46,7 @@ class A2AResponseError(RuntimeError):
         self.code = code
 
 
-async def _a2a_task_state(client: httpx.AsyncClient, url: str, execution_id: str, method: str) -> str:
+async def _a2a_task(client: httpx.AsyncClient, url: str, execution_id: str, method: str) -> dict:
     call_id = str(uuid4())
     response = await client.post(url, json={
         "jsonrpc": "2.0",
@@ -69,12 +69,18 @@ async def _a2a_task_state(client: httpx.AsyncClient, url: str, execution_id: str
     status = task.get("status")
     if not isinstance(status, dict) or not isinstance(status.get("state"), str):
         raise RuntimeError("A2A response is missing the task state")
-    return status["state"]
+    return task
+
+
+async def get_a2a_task(client: httpx.AsyncClient, url: str, execution_id: str) -> dict:
+    """Read the task and any artifacts through a fresh A2A v0.3 request."""
+    return await _a2a_task(client, url, execution_id, "tasks/get")
 
 
 async def get_a2a_task_state(client: httpx.AsyncClient, url: str, execution_id: str) -> str:
     """Read the current state through a fresh A2A v0.3 status request."""
-    return await _a2a_task_state(client, url, execution_id, "tasks/get")
+    task = await get_a2a_task(client, url, execution_id)
+    return task["status"]["state"]
 
 
 async def cancel_a2a_task(
@@ -83,7 +89,8 @@ async def cancel_a2a_task(
     """Send an A2A v0.3 stop and reconcile the reported task status."""
     task_id = task_id or execution.execution_id
     try:
-        state = await _a2a_task_state(client, url, task_id, "tasks/cancel")
+        task = await _a2a_task(client, url, task_id, "tasks/cancel")
+        state = task["status"]["state"]
     except A2AResponseError as exc:
         if exc.code != -32002:
             raise

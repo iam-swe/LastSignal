@@ -1,0 +1,11 @@
+- gateways: [default]
+  matches:
+  - path: {exact: /tasks-$route_token}
+  policies:
+    mcpGuardrails: *release_guardrails
+$task_status_policy
+  backends:
+  - mcp:
+      targets:
+      - name: release-tasks
+        mcp: {host: "http://127.0.0.1:$native_port/mcp"}

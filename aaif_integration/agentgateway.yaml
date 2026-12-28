@@ -7,7 +7,7 @@ routes:
   matches:
   - path: {exact: /mcp-$route_token}
   policies:
-    mcpGuardrails:
+    mcpGuardrails: &release_guardrails
       processors:
       - kind: remote
         host: "127.0.0.1:$policy_port"
@@ -18,6 +18,7 @@ routes:
       targets:
       - name: lastsignal
         mcp: {host: "http://127.0.0.1:$mcp_port/mcp"}
+$native_task_route
 - gateways: [default]
   matches:
   - path: {exact: /review-$route_token}

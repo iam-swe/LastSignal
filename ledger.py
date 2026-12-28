@@ -119,6 +119,12 @@ CREATE TABLE IF NOT EXISTS release_grants (
     execution_id TEXT PRIMARY KEY NOT NULL REFERENCES executions(execution_id),
     epoch INTEGER NOT NULL CHECK (epoch > 0)
 );
+CREATE TABLE IF NOT EXISTS native_release_tasks (
+    execution_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(execution_id),
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    cancel_received_seq INTEGER REFERENCES events(seq)
+);
 """
 
 SUBTREE_CTE = """
@@ -451,8 +457,8 @@ def record(conn: sqlite3.Connection, execution_id: str, kind: str) -> int:
 
 def create_job(
     db: str | Path, execution_id: str, *, parent_id: str | None = None,
-    grant: ExecutionGrant | None = None,
-) -> None:
+    grant: ExecutionGrant | None = None, native_task: bool = False,
+) -> float | None:
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         _insert_execution(conn, execution_id, parent_id, RELEASE_JOB_KIND, grant)
@@ -466,6 +472,14 @@ def create_job(
                 (execution_id, grant.epoch),
             )
         record(conn, execution_id, "job_accepted")
+        if native_task:
+            now = time()
+            conn.execute(
+                "INSERT INTO native_release_tasks (execution_id, created_at, updated_at) VALUES (?, ?, ?)",
+                (execution_id, now, now),
+            )
+            return now
+        return None
 
 
 def _release_for_control(
@@ -494,6 +508,43 @@ def get_release_job_status(
     with closing(connect(db)) as conn:
         job = _release_for_control(conn, execution_id, control_token, require_control)
         return job["state"] if job else None
+
+
+def read_native_release_task(
+    db: str | Path, task_id: str, *, control_token: str | None,
+) -> dict | None:
+    with closing(connect(db)) as conn:
+        task = conn.execute(
+            """
+            SELECT native_release_tasks.*, jobs.state, effects.commit_seq, execution_authorities.control_digest
+            FROM native_release_tasks JOIN jobs USING (execution_id) JOIN executions USING (execution_id)
+            JOIN execution_authorities USING (root_id) LEFT JOIN effects USING (execution_id)
+            WHERE execution_id = ?
+            """, (task_id,),
+        ).fetchone()
+        if task is None:
+            return None
+        _check_control(task["control_digest"], control_token, required=True)
+        return {key: task[key] for key in ("state", "created_at", "updated_at", "commit_seq")}
+
+
+def request_native_release_cancel(db: str | Path, task_id: str, *, control_token: str | None) -> None:
+    """Accept an MCP task stop request under the delayed-delivery schedule."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        task = conn.execute(
+            "SELECT cancel_received_seq FROM native_release_tasks WHERE execution_id = ?", (task_id,),
+        ).fetchone()
+        if task is None:
+            raise ValueError("Unknown native release task")
+        job = _release_for_control(conn, task_id, control_token, True)
+        if task["cancel_received_seq"] is None and job["state"] in ACTIVE_STATES:
+            _request_cancellation(conn, task_id)
+            seq = record(conn, task_id, "mcp_task_cancel_received")
+            # The schedule withholds delivery to the worker until its pending write settles.
+            conn.execute(
+                "UPDATE native_release_tasks SET cancel_received_seq = ? WHERE execution_id = ?", (seq, task_id),
+            )
 
 
 def cancel_release_job(
@@ -536,44 +587,72 @@ def claim_job(db: str | Path) -> str | None:
         return execution_id
 
 
+def _release_checkpoint(conn: sqlite3.Connection, execution_id: str) -> str:
+    row = conn.execute(
+        """
+        SELECT jobs.state, jobs.gate_open, cancellation_requests.release_delivery_seq,
+               release_grants.epoch AS admitted_epoch, execution_authorities.epoch AS current_epoch,
+               execution_authorities.expires_at, execution_authorities.revoked_seq
+        FROM jobs
+        JOIN executions USING (execution_id)
+        LEFT JOIN cancellation_requests USING (execution_id)
+        LEFT JOIN release_grants USING (execution_id)
+        LEFT JOIN execution_authorities USING (root_id)
+        WHERE jobs.execution_id = ?
+        """,
+        (execution_id,),
+    ).fetchone()
+    if row is None or row["state"] == "queued":
+        raise ValueError(f"Release job has not been claimed: {execution_id}")
+    if row["state"] != "running":
+        return "settled"
+    if row["release_delivery_seq"] is not None:
+        _acknowledge_release_cancellation(conn, execution_id)
+        return "settled"
+    if not row["gate_open"]:
+        return "waiting"
+    if not _can_commit_effect(row):
+        record(conn, execution_id, "effect_denied")
+        _set_release_state(conn, execution_id, job_state="authority_denied", execution_state="failed")
+        return "settled"
+    return "ready"
+
+
 def commit_released_job(db: str | Path, execution_id: str) -> bool:
     """Run the worker checkpoint and return whether the job has settled."""
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT jobs.state, jobs.gate_open, cancellation_requests.release_delivery_seq,
-                   release_grants.epoch AS admitted_epoch, execution_authorities.epoch AS current_epoch,
-                   execution_authorities.expires_at, execution_authorities.revoked_seq
-            FROM jobs
-            JOIN executions USING (execution_id)
-            LEFT JOIN cancellation_requests USING (execution_id)
-            LEFT JOIN release_grants USING (execution_id)
-            LEFT JOIN execution_authorities USING (root_id)
-            WHERE jobs.execution_id = ?
-            """,
-            (execution_id,),
-        ).fetchone()
-        if row is None or row["state"] == "queued":
-            raise ValueError(f"Release job has not been claimed: {execution_id}")
-        if row["state"] in {"committed", "cancelled", "authority_denied"}:
-            return True
-        if row["release_delivery_seq"] is not None:
-            _acknowledge_release_cancellation(conn, execution_id)
-            return True
-        if not row["gate_open"]:
-            return False
-        # Revocation uses the same SQLite write transaction boundary as this effect.
-        if not _can_commit_effect(row):
-            record(conn, execution_id, "effect_denied")
-            _set_release_state(conn, execution_id, job_state="authority_denied", execution_state="failed")
-            return True
+        checkpoint = _release_checkpoint(conn, execution_id)
+        if checkpoint != "ready":
+            return checkpoint == "settled"
+        # The check above and the local effect use the same SQLite transaction.
         seq = record(conn, execution_id, "effect_committed")
         conn.execute(
             "INSERT INTO effects (execution_id, commit_seq) VALUES (?, ?)", (execution_id, seq)
         )
         _set_release_state(conn, execution_id, job_state="committed", execution_state="succeeded")
         return True
+
+
+def begin_destination_dispatch(db: str | Path, execution_id: str) -> str:
+    """Reserve one dispatch. A missing destination reply never reopens it."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        checkpoint = _release_checkpoint(conn, execution_id)
+        if checkpoint == "ready":
+            _set_release_state(conn, execution_id, job_state="destination_in_flight", execution_state="running")
+            record(conn, execution_id, "destination_dispatch_started")
+        return checkpoint
+
+
+def record_destination_reply_lost(db: str | Path, execution_id: str) -> None:
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute("SELECT state FROM jobs WHERE execution_id = ?", (execution_id,)).fetchone()
+        if job is None or job["state"] != "destination_in_flight":
+            raise ValueError("No destination dispatch is in flight")
+        record(conn, execution_id, "destination_reply_lost")
+        _set_release_state(conn, execution_id, job_state="destination_reply_lost", execution_state="failed")
 
 
 def _can_commit_effect(row: sqlite3.Row) -> bool:
@@ -594,6 +673,7 @@ def _set_release_state(
     conn: sqlite3.Connection, execution_id: str, *, job_state: str, execution_state: str
 ) -> None:
     conn.execute("UPDATE jobs SET state = ? WHERE execution_id = ?", (job_state, execution_id))
+    conn.execute("UPDATE native_release_tasks SET updated_at = ? WHERE execution_id = ?", (time(), execution_id))
     conn.execute(
         "UPDATE executions SET state = ? WHERE execution_id = ?", (execution_state, execution_id)
     )

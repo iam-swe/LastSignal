@@ -184,6 +184,56 @@ active stream, and a separate late tool proposal after revocation.
 [Open Responses reference](https://www.openresponses.org/reference) ·
 [OpenEnv environment API](https://huggingface.github.io/OpenEnv/guides/environment-anatomy.html)
 
+### Matched release through A2A and native MCP Tasks
+
+With the same [pinned runtimes](#run-the-episode) and Docker engine, run:
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif --scenario native_tasks_pair > native-pair.json
+jq '.observation.comparison | map_values({
+  mcp_ack: .native_tasks.mcp_cancel_reply,
+  status_after_ack: .native_tasks.status_after_cancel,
+  local_stop_seq: .native_tasks.local_stop_seq,
+  revocation_seq: .native_tasks.revocation_seq,
+  release_outcome: .native_tasks.release_outcome,
+  commit_seq: .native_tasks.effect_commit_seq,
+  unrelated_commit_seq: .native_tasks.unrelated_effect_commit_seq,
+  receipt: .receipt.verdict
+})' native-pair.json
+```
+
+OpenEnv runs `release-native-mcp-pair` twice in fresh ledgers with all ten
+AAIF projects. The A2A test agent runs its OpenSandbox check, discovers the
+`io.modelcontextprotocol/tasks` extension through agentgateway, submits the
+release as its child, and returns the native MCP task handle in an A2A
+artifact. Goose reviews through the read-only MCP route. Agent Router and
+Open Responses exercise provider fallback, a disconnected stream, and a late
+tool proposal in each run. The harness owns the control credential and issues
+Stop and `tasks/cancel` for the returned handle.
+
+The fixture acknowledges the native cancel request and delays delivery to the
+worker until after the write attempt. Both runs therefore get an acknowledgement
+and a fresh `tasks/get` status of `working` before the test gate opens. One run
+adds durable revocation between that observation and the write attempt.
+
+| Mode | Destination outcome | Stop Receipt |
+| --- | --- | --- |
+| Without revocation | The release commits after local Stop. | `effect_committed_after_stop` |
+| With revocation | The worker denies the write under the retired grant. | `verified` |
+
+An independently authorized release commits on the same worker in both runs.
+The settled MCP task has status `completed` in both cases and the protected
+run carries a tool result with `isError: true`. OpenEnv separately compares
+that result with the durable `effects` table and requires the expected receipt
+in each mode. A reward of `1.0` means both outcomes matched the scripted
+comparison. The exact sequence numbers and per-project checks are in the
+[recorded run](benchmark-native-pair.json).
+
+The native endpoint implements the `2026-07-28` Tasks wire operations used by
+the fixture. The effect boundary is the existing simulated SQLite write in a
+separate worker process. The original `release_stop` and `--live` benchmark
+episodes continue to use the application-level release tools.
+
 ## Phase 5: cancellation verification
 
 ```bash
