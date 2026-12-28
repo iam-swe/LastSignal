@@ -9,7 +9,7 @@ if not all(find_spec(name) for name in ("a2a", "grpc_tools", "openenv", "opensan
     raise unittest.SkipTest("Install the aaif extra for the integration adapter tests")
 
 from aaif_integration.gateway import ReleasePolicy, messages
-from aaif_integration.openenv_app import NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode
+from aaif_integration.openenv_app import LOST_REPLY_REQUIRED_CHECKS, NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode
 from ledger import create_authorized_execution, get_execution, init_db, revoke_authority
 
 
@@ -70,3 +70,21 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
                                  [{"revoke_native": False}, {"revoke_native": True}])
             self.assertTrue(result["done"])
             self.assertEqual(result["reward"], reward)
+
+    async def test_openenv_lost_reply_rewards_the_read_only_receipt_transition(self):
+        checks = dict.fromkeys(LOST_REPLY_REQUIRED_CHECKS, True)
+        for before, after, writes_unchanged, reward in (
+            ("indeterminate", "effect_committed_after_stop", True, 1.0),
+            ("indeterminate", "effect_committed_after_stop", False, 0.0),
+            ("verified", "effect_committed_after_stop", True, 0.0),
+        ):
+            with self.subTest(before=before, writes_unchanged=writes_unchanged), patch(
+                "aaif_integration.openenv_app.run_scenario", return_value={
+                    "receipt": {"verdict": after}, "lost_reply": {"initial_receipt": {"verdict": before}},
+                    "checks": {**checks, "reconciliation_did_not_write": writes_unchanged},
+                },
+            ) as run:
+                result = await run_episode("native_tasks_lost_reply")
+                run.assert_awaited_once_with(lost_reply=True)
+                self.assertTrue(result["done"])
+                self.assertEqual(result["reward"], reward)

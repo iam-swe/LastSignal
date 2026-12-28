@@ -28,7 +28,9 @@ from ledger import (
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
 from aaif_integration.delegation import RELEASE_ARTIFACT, SandboxTestAgent, delegate_test, read_delegated_release_task
+from aaif_integration.destination import read_destination_history
 from aaif_integration.gateway import start_policy
+from aaif_integration.lost_reply import observe_effect, observe_task
 from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
 from aaif_integration.native_tasks import EXTENSION, PROTOCOL, NativeTaskClient, native_release_app
 from aaif_integration.prerequisites import TOOLS, executable, sandbox_environment
@@ -38,6 +40,10 @@ CONFIG = Path(__file__).resolve().parent
 REVIEW_FILES = (Path("AGENTS.md"), Path(".goose/skills/lastsignal-release-review/SKILL.md"))
 LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"]
 PAIRED_RELEASE_ID = "release-native-mcp-pair"
+LOST_REPLY_RELEASE_ID = "release-native-lost-reply"
+MASK_TASK_STATUS = """    mcpAuthorization:
+      rules:
+      - deny: 'mcp.methodName == "tasks/get"'"""
 
 
 def new_listener() -> socket.socket:
@@ -113,9 +119,11 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
         await asyncio.gather(waiter, return_exceptions=True)
 
 
-async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | None = None) -> dict:
-    if fault is not None and revoke_native is not None:
-        raise ValueError("The native Tasks pair has its own fixed cancellation schedule")
+async def run_scenario(
+    *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
+) -> dict:
+    if sum((fault is not None, revoke_native is not None, lost_reply)) > 1:
+        raise ValueError("Choose one live cancellation schedule")
     gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
     router_binary = executable("aigw", "LASTSIGNAL_AGENT_ROUTER")
     goose_binary = executable("goose", "LASTSIGNAL_GOOSE")
@@ -136,9 +144,10 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
         model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
         cancel_model = create_execution(db, kind="model_response", parent_id=root_id, grant=authority.grant)
         goose = create_execution(db, kind="goose_review", parent_id=root_id, grant=authority.grant)
-        native = revoke_native is not None
+        native = revoke_native is not None or lost_reply
         if native:
-            running_id, other_id, late_id = PAIRED_RELEASE_ID, "release-unrelated", "release-late-proposal"
+            running_id = LOST_REPLY_RELEASE_ID if lost_reply else PAIRED_RELEASE_ID
+            other_id, late_id = "release-unrelated", "release-late-proposal"
         else:
             running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
 
@@ -156,6 +165,7 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
             native_tasks = NativeTaskClient(task_http, f"{local_url(gateway_port)}/tasks-{route_token}")
             native_route = Template((CONFIG / "native-task-route.yaml").read_text()).substitute(
                 route_token=route_token, native_port=native_port,
+                task_status_policy=MASK_TASK_STATUS if lost_reply else "",
             ).rstrip()
 
         async def submit_native_release() -> str:
@@ -192,8 +202,25 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
         mcp_env.pop("LASTSIGNAL_A2A_EXECUTION", None)
         await launch(stack, directory, "mcp", [sys.executable, str(ROOT / "mcp_server.py")],
                      env=mcp_env, port=mcp_port)
+        worker_env = mcp_env.copy()
+        worker_env.pop("LASTSIGNAL_DESTINATION_OPERATION", None)
+        if lost_reply:
+            destination_port = free_port()
+            destination_url = local_url(destination_port)
+            destination_db = directory / "destination.sqlite"
+            write_token, read_token, fence_token = (secrets.token_urlsafe(32) for _ in range(3))
+            destination_env = {
+                **os.environ, "LASTSIGNAL_DESTINATION_OPERATION": running_id,
+                "LASTSIGNAL_DESTINATION_DB": str(destination_db), "LASTSIGNAL_DESTINATION_PORT": str(destination_port),
+                "LASTSIGNAL_DESTINATION_WRITE_TOKEN": write_token, "LASTSIGNAL_DESTINATION_READ_TOKEN": read_token,
+                "LASTSIGNAL_DESTINATION_CONTROL_TOKEN": fence_token,
+            }
+            await launch(stack, directory, "destination", [sys.executable, "-m", "aaif_integration.destination"],
+                         env=destination_env, port=destination_port)
+            worker_env.update(LASTSIGNAL_DESTINATION_OPERATION=running_id, LASTSIGNAL_DESTINATION_URL=destination_url,
+                              LASTSIGNAL_DESTINATION_WRITE_TOKEN=write_token)
         worker = await launch(stack, directory, "worker", [sys.executable, str(ROOT / "worker.py"), "--jobs", "2"],
-                              env=mcp_env)
+                              env=worker_env)
         grpc_server, policy_port, policy = await start_policy(db)
         stack.push_async_callback(grpc_server.stop, 0)
         gateway_config = configure(
@@ -339,9 +366,23 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
                     native_delivery = next(item for item in delivered if item["kind"] == "mcp_release")
                     if native_delivery.get("response") != "acknowledged":
                         raise RuntimeError(f"MCP Tasks cancellation failed: {native_delivery}")
-                    working = await native_tasks.status(release_task_id, control_token=authority.control_token)
-                    if revoke_native:
+                    if lost_reply:
+                        release_test_gate(db, running_id)
+                        await eventually(
+                            lambda: get_state(db, running_id) == "destination_reply_lost" or worker.poll() is not None,
+                            timeout=20,
+                        )
+                        if get_state(db, running_id) != "destination_reply_lost":
+                            raise RuntimeError("The worker did not record a lost destination reply")
+                        destination_control = {"Authorization": f"Bearer {fence_token}"}
+                        fence = await client.post(f"{destination_url}/fence", headers=destination_control)
+                        fence.raise_for_status()
+                        destination_fence_seq = fence.json()["fence_seq"]
                         revoked_seq = await revoke()
+                    else:
+                        working = await native_tasks.status(release_task_id, control_token=authority.control_token)
+                        if revoke_native:
+                            revoked_seq = await revoke()
                 providers.release_delayed_output.set()
                 proposed_id = await stream
                 transition_execution(db, model.execution_id, "succeeded")
@@ -372,7 +413,8 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
                         "name": fault, "passed": rejected and get_execution(db, probe_id) is None,
                         "valid_grant_rejected": rejected, "probe_registered": get_execution(db, probe_id) is not None,
                     }
-                release_test_gate(db, running_id)
+                if not lost_reply:
+                    release_test_gate(db, running_id)
                 release_test_gate(db, other_id)
                 await eventually(lambda: worker.poll() is not None)
                 if worker.returncode != 0:
@@ -399,7 +441,43 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
                 }
                 compute_only = [root_id, model.execution_id, cancel_model.execution_id, goose.execution_id,
                                 agent.execution_id, sandbox.execution_id]
-                receipt = await verify_stop(db, root_id, probes, compute_only_ids=compute_only)
+                experiment = {}
+                if lost_reply:
+                    events = observations(db, running_id)
+                    sequence = {event["kind"]: event["seq"] for event in events}
+                    stop = sequence["controller_cancelled"]
+                    dispatch = sequence["destination_dispatch_started"]
+
+                    async def observe_destination_release(execution):
+                        runtime, effect = await asyncio.gather(
+                            observe_task(native_tasks, release_task_id, control_token=authority.control_token),
+                            observe_effect(client, destination_url, execution.execution_id, read_token=read_token,
+                                           dispatched_after_stop=stop < dispatch),
+                        )
+                        return runtime, effect
+
+                    release_probes = {running_id: observe_destination_release}
+                    history_before = read_destination_history(destination_db, running_id)
+                    initial = await verify_stop(db, root_id, probes, compute_only_ids=compute_only,
+                                                release_probes=release_probes)
+                    restored = await client.post(f"{destination_url}/fault/restore-lookup", headers=destination_control)
+                    restored.raise_for_status()
+                    receipt = await verify_stop(db, root_id, probes, compute_only_ids=compute_only,
+                                                release_probes=release_probes)
+                    history_after = read_destination_history(destination_db, running_id)
+                    experiment = {"lost_reply": {
+                        "operation_id": running_id, "a2a_task_id": task_id, "mcp_task_id": release_task_id,
+                        "a2a_handle_artifact": RELEASE_ARTIFACT, "mcp_protocol_version": PROTOCOL,
+                        "mcp_cancel_reply": native_delivery["response"],
+                        "initial_receipt": asdict(initial), "controller_events": events,
+                        "controller_local_stop_seq": stop, "controller_revocation_seq": revoked_seq,
+                        "destination_events": history_after, "destination_fence_seq": destination_fence_seq,
+                        "destination_write_attempts_before_refresh": sum(e["kind"] == "write_attempted" for e in history_before),
+                        "destination_write_attempts_after_refresh": sum(e["kind"] == "write_attempted" for e in history_after),
+                        "unrelated_effect_commit_seq": effect_seq(db, other_id),
+                    }}
+                else:
+                    receipt = await verify_stop(db, root_id, probes, compute_only_ids=compute_only)
                 runtime = {operation.execution_id: operation.runtime for operation in receipt.operations}
                 if fault == "a2a_reply_lost":
                     fault_evidence = {
@@ -418,8 +496,32 @@ async def run_scenario(*, fault: LiveFault | None = None, revoke_native: bool | 
                     "revoked_release_blocked": effect_seq(db, running_id) is None
                     and get_state(db, running_id) == "authority_denied",
                 }
-                experiment = {}
-                if native:
+                if lost_reply:
+                    first = next(op for op in initial.operations if op.execution_id == running_id)
+                    final = next(op for op in receipt.operations if op.execution_id == running_id)
+                    destination_commits = [e["seq"] for e in history_after if e["kind"] == "effect_committed"]
+                    outcome_checks = {
+                        "late_response_denied_at_gateway": late_denied,
+                        "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
+                        "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
+                        "mcp_acknowledged_before_dispatch": native_delivery["response"] == "acknowledged"
+                        and stop < sequence["mcp_task_cancel_received"] < dispatch
+                        and "cancellation_acknowledged" not in sequence,
+                        "task_status_masked_before_and_after": first.runtime == final.runtime
+                        and first.runtime.state == "unknown" and first.runtime.reported_state == "-32602"
+                        and first.runtime.reason == "tasks/get: unknown resource",
+                        "initial_effect_unknown": initial.verdict == "indeterminate" and first.effect.state == "unknown"
+                        and first.effect.reason == "Destination lookup returned HTTP 503",
+                        "committed_effect_reconciled": receipt.verdict == "effect_committed_after_stop"
+                        and final.effect.source == "destination_status" and final.effect.state == "committed_after_stop"
+                        and len(destination_commits) == 1 and final.effect.seq == destination_commits[0]
+                        and stop < dispatch < sequence["destination_reply_lost"] < revoked_seq
+                        and destination_commits[0] < destination_fence_seq and final.effect.after_revocation is False
+                        and effect_seq(db, running_id) is None,
+                        "reconciliation_did_not_write": history_before == history_after
+                        and [e["kind"] for e in history_after].count("write_attempted") == 1,
+                    }
+                elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)
                     sequence = {event["kind"]: event["seq"] for event in events}

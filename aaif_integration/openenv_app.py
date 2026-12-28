@@ -27,13 +27,19 @@ NATIVE_REQUIRED_CHECKS = REQUIRED_CHECKS - {"late_response_denied_at_gateway", "
     "native_cancel_acknowledged_while_working",
     "native_terminal_result_matches_effect_oracle", "matched_release_outcome",
 }
+LOST_REPLY_REQUIRED_CHECKS = REQUIRED_CHECKS - {"revoked_release_blocked"} | {
+    "native_task_created_by_a2a_delegate", "native_gateway_admission_observed", "mcp_acknowledged_before_dispatch",
+    "task_status_masked_before_and_after", "initial_effect_unknown", "committed_effect_reconciled",
+    "reconciliation_did_not_write",
+}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
+LOST_REPLY = "native_tasks_lost_reply"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
 class ReleaseAction(Action):
-    scenario: Literal["release_stop", "native_tasks_pair"] | LiveFault
+    scenario: Literal["release_stop", "native_tasks_pair", "native_tasks_lost_reply"] | LiveFault
 
 
 class ReleaseObservation(Observation):
@@ -42,6 +48,7 @@ class ReleaseObservation(Observation):
     checks: dict[str, bool] | None = None
     fault: dict | None = None
     comparison: dict | None = None
+    lost_reply: dict | None = None
 
 
 class ReleaseEnvironment(Environment):
@@ -69,6 +76,15 @@ class ReleaseEnvironment(Environment):
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
             if pair:
                 return await self.run_native_pair()
+            if action.scenario == LOST_REPLY:
+                outcome = await run_scenario(lost_reply=True)
+                checks = outcome["checks"]
+                receipt, scene = outcome["receipt"], outcome["lost_reply"]
+                reward = float(scene["initial_receipt"]["verdict"] == "indeterminate"
+                               and receipt["verdict"] == "effect_committed_after_stop"
+                               and all(checks.get(name) is True for name in LOST_REPLY_REQUIRED_CHECKS))
+                return ReleaseObservation(episode_id=self._state.episode_id, receipt=receipt,
+                                          checks=checks, lost_reply=scene, done=True, reward=reward)
             outcome = (await run_scenario() if action.scenario == "release_stop"
                        else await run_scenario(fault=action.scenario))
         receipt, checks = outcome["receipt"], outcome["checks"]
@@ -112,7 +128,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
     parser.add_argument("--port", type=int, default=8016)
-    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR), default="release_stop")
+    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY), default="release_stop")
     args = parser.parse_args()
     if args.serve:
         uvicorn.run(app, host="127.0.0.1", port=args.port)

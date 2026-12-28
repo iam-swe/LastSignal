@@ -66,6 +66,7 @@ class StopReceipt:
 
 
 RuntimeProbe = Callable[[Execution], Awaitable[RuntimeEvidence]]
+ReleaseProbe = Callable[[Execution], Awaitable[tuple[RuntimeEvidence, EffectEvidence]]]
 
 
 def observe_local_task(task: asyncio.Task | None) -> RuntimeEvidence:
@@ -148,6 +149,7 @@ def _observe_release(
 async def verify_stop(
     db: str | Path, execution_id: str, probes: Mapping[str, RuntimeProbe] | None = None, *,
     compute_only_ids: Collection[str] = (), timeout: float = 5,
+    release_probes: Mapping[str, ReleaseProbe] | None = None,
 ) -> StopReceipt:
     """Build a receipt without updating lifecycle, delivering cancellation, or retrying work."""
     started_at = datetime.now(UTC).isoformat()
@@ -164,11 +166,21 @@ async def verify_stop(
     boundary_events = [seq for seq in (snapshot.request_seq, snapshot.revoked_seq) if seq is not None]
     stop_seq = min(boundary_events, default=None)
     probes = probes or {}
+    release_probes = release_probes or {}
 
     async def observe(operation: OperationSnapshot) -> OperationEvidence:
         execution = operation.execution
         if execution.kind == RELEASE_JOB_KIND:
-            runtime, effect = _observe_release(operation, stop_seq, snapshot.revoked_seq)
+            release_probe = release_probes.get(execution.execution_id)
+            if release_probe is None:
+                runtime, effect = _observe_release(operation, stop_seq, snapshot.revoked_seq)
+            else:
+                try:
+                    async with asyncio.timeout(timeout):
+                        runtime, effect = await release_probe(execution)
+                except Exception:
+                    runtime = RuntimeEvidence("unknown", "release_probe", reason="External evidence probe failed")
+                    effect = EffectEvidence("unknown", "release_probe", reason="External evidence probe failed")
         else:
             probe = probes.get(execution.kind)
             runtime = RuntimeEvidence("unknown", "runtime_probe", reason="No status probe configured")

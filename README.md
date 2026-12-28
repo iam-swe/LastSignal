@@ -234,6 +234,44 @@ the fixture. The effect boundary is the existing simulated SQLite write in a
 separate worker process. The original `release_stop` and `--live` benchmark
 episodes continue to use the application-level release tools.
 
+### Lost destination reply and read-only reconciliation
+
+Use the same [live setup](#run-the-episode) to run the additional all-ten-project scene:
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif --scenario native_tasks_lost_reply > lost-reply.json
+jq '.observation as $o | $o.lost_reply as $run | {
+  operation: $run.operation_id,
+  receipts: ([$run.initial_receipt, $o.receipt] | map({
+    verdict,
+    release: (.operations[] | select(.execution_id == $run.operation_id) | {runtime: .runtime.state, effect: .effect.state})
+  })),
+  destination_write_attempts: [$run.destination_write_attempts_before_refresh, $run.destination_write_attempts_after_refresh]
+}' lost-reply.json
+```
+
+The A2A delegate returns the native MCP task handle over the same agentgateway
+route used to submit the release. After local Stop and the native cancel
+acknowledgement, the harness opens the test gate. The worker dispatches once to
+a separate loopback destination with its own SQLite store. The destination
+commits, drops the write response and then fences the grant. The worker records
+the read timeout in the controller ledger. The destination retains its committed operation.
+
+| Observation | Initial receipt | Refreshed receipt |
+| --- | --- | --- |
+| MCP task status | Unknown (`tasks/get` denied by agentgateway) | Unknown |
+| Effect for the same operation | `unknown` (destination lookup unavailable) | `committed_after_stop`, before the destination fence |
+| Stop Receipt | `indeterminate` | `effect_committed_after_stop` |
+| Destination write attempts | 1 | 1 |
+
+The refresh uses a read-only credential on the destination's status API. An
+independently authorized release still commits on the same worker. OpenEnv
+scores the receipts against the destination's ledger and checks that its write
+history is identical before and after reconciliation. Controller and
+destination sequence numbers refer to different ledgers. The phase gates put
+local Stop before dispatch, and the destination ledger orders commit before
+its fence. [Recorded run](benchmark-native-lost-reply.json)
+
 ## Phase 5: cancellation verification
 
 ```bash
