@@ -1,22 +1,77 @@
+import asyncio
 import json
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 if not all(find_spec(name) for name in ("a2a", "grpc_tools", "openenv", "opensandbox")):
     raise unittest.SkipTest("Install the aaif extra for the integration adapter tests")
 
+from a2a.server.agent_execution import RequestContext
+from a2a.server.events import EventQueue
+from a2a.types import Message, MessageSendParams, Part, TextPart
+from opensandbox.config import ConnectionConfig
+
 from aaif_integration.gateway import ReleasePolicy, messages
 from aaif_integration.openenv_app import (
-    LOST_REPLY_REQUIRED_CHECKS, MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS,
+    BEFORE_SEND_REQUIRED_CHECKS, LOST_REPLY_REQUIRED_CHECKS, MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS,
     NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode,
 )
-from ledger import create_authorized_execution, get_execution, init_db, revoke_authority
+from aaif_integration.restart_delegate import RestartableReleaseAgent, read_intent
+from ledger import create_authorized_execution, create_execution, get_execution, init_db, revoke_authority
 
 
 class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
+    async def test_overlapping_a2a_message_cannot_change_dispatch_correlation(self):
+        def request(message_id):
+            incoming = Message(message_id=message_id, role="user", parts=[Part(root=TextPart(text="Test release"))])
+            return RequestContext(request=MessageSendParams(message=incoming))
+
+        sandbox_requested, continue_sandbox = asyncio.Event(), asyncio.Event()
+
+        async def create_sandbox(*args, **kwargs):
+            sandbox_requested.set()
+            await continue_sandbox.wait()
+            return SimpleNamespace(
+                id="sandbox-test",
+                get_info=AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(state="running"))),
+                commands=SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(
+                    error=None, logs=SimpleNamespace(stdout=[SimpleNamespace(text="lastsignal-sandbox-test")]),
+                ))),
+            )
+
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authority = create_authorized_execution(db)
+            parent = create_execution(db, kind="test_agent", parent_id=authority.execution.execution_id, grant=authority.grant)
+            sandbox = create_execution(db, kind="sandbox", parent_id=parent.execution_id, grant=authority.grant)
+            delegate = RestartableReleaseAgent(
+                db, parent.execution_id, sandbox.execution_id, ConnectionConfig(domain="127.0.0.1:1"),
+                operation_id="release", mcp_url="http://127.0.0.1:1", grant=authority.grant,
+            )
+            with patch("aaif_integration.delegation.Sandbox.create", side_effect=create_sandbox), patch(
+                "aaif_integration.restart_delegate.NativeTaskClient",
+            ) as client:
+                client.return_value.discover = AsyncMock()
+                client.return_value.start = AsyncMock(return_value="task-handle")
+                original = asyncio.create_task(delegate.execute(request("first-message"), EventQueue()))
+                try:
+                    await asyncio.wait_for(sandbox_requested.wait(), 5)
+                    with self.assertRaisesRegex(RuntimeError, "already has a delegated A2A task"):
+                        await delegate.execute(request("overlapping-message"), EventQueue())
+                finally:
+                    continue_sandbox.set()
+                    delegate.finished.set()
+                    await asyncio.wait_for(original, 5)
+                self.assertIsNone(delegate.failure)
+                self.assertEqual(read_intent(db, "release")["message_id"], "first-message")
+                self.assertEqual(read_intent(db, "release")["task_handle"], "task-handle")
+                client.return_value.start.assert_awaited_once()
+
     async def test_extmcp_admission_rechecks_grant_after_revocation(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "ledger.sqlite"
@@ -134,3 +189,17 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
                 ])
                 self.assertTrue(result["done"])
                 self.assertEqual(result["reward"], reward)
+
+    async def test_openenv_before_send_requires_zero_acceptance_and_redispatch(self):
+        checks = dict.fromkeys(BEFORE_SEND_REQUIRED_CHECKS, True)
+        for failed_check in (None, "target_release_never_accepted_or_committed", "recovery_without_redispatch"):
+            with self.subTest(failed_check=failed_check):
+                run_checks = {name: name != failed_check for name in checks}
+                with patch("aaif_integration.openenv_app.run_scenario", return_value={
+                    "receipt": {"verdict": "indeterminate"}, "missing_handle": {"fault_window": "before_send"},
+                    "checks": run_checks,
+                }) as run:
+                    result = await run_episode("native_tasks_before_send_crash")
+                    run.assert_awaited_once_with(before_send=True)
+                self.assertTrue(result["done"])
+                self.assertEqual(result["reward"], 1.0 if failed_check is None else 0.0)

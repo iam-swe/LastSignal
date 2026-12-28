@@ -65,6 +65,9 @@ class LostReplyTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(final.quiescence, "unknown")
                 self.assertEqual(final.operations[0].effect.seq, 2)
                 self.assertIs(final.operations[0].effect.after_revocation, False)
+                self.assertEqual(final.operations[0].effect.revocation_seq, 3)
+                self.assertEqual(final.operations[0].effect.sequence_domain, "destination_ledger")
+                self.assertIs(final.operations[0].effect.after_local_stop, True)
                 self.assertEqual((await client.get("/operations/release", headers=control)).status_code, 403)
 
             self.assertEqual(read_destination_history(destination_db, "release"), [

@@ -18,6 +18,7 @@ from ledger import (
     effect_seq,
     get_execution,
     init_db,
+    mark_controller_cancelled,
     observations,
     record,
     release_test_gate,
@@ -109,6 +110,32 @@ class StopReceiptTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation.effect.state, "prevented")
         self.assertGreater(operation.effect.seq, revocation.seq)
         self.assertIsNone(operation.cancellation_acknowledged_seq)
+
+    async def test_commit_between_local_stop_and_revocation_is_reported(self):
+        authority = create_authorized_execution(self.db)
+        root_id = authority.execution.execution_id
+        create_job(self.db, "release", parent_id=root_id, grant=authority.grant)
+        self.assertEqual(claim_job(self.db), "release")
+        release_test_gate(self.db, "release")
+        mark_controller_cancelled(self.db, root_id)
+        local_stop = observations(self.db, root_id)[-1]["seq"]
+        self.assertTrue(commit_released_job(self.db, "release"))
+        revocation = revoke_authority(self.db, root_id, control_token=authority.control_token)
+        request_cancellation(self.db, root_id)
+
+        receipt = await verify_stop(self.db, "release")
+        self.assertEqual(receipt.verdict, "effect_committed_after_stop")
+        self.assertEqual(receipt.quiescence, "verified")
+        self.assertEqual(receipt.local_stop_seq, local_stop)
+        self.assertEqual(receipt.stop_seq, revocation.seq)
+        self.assertGreater(receipt.cancel_requested_seq, revocation.seq)
+        effect = receipt.operations[0].effect
+        self.assertEqual(effect.sequence_domain, "controller_ledger")
+        self.assertEqual(effect.revocation_seq, revocation.seq)
+        self.assertLess(local_stop, effect.seq)
+        self.assertLess(effect.seq, revocation.seq)
+        self.assertIs(effect.after_local_stop, True)
+        self.assertIs(effect.after_revocation, False)
 
     async def test_fresh_a2a_status_can_verify_stop_without_cancel_ack(self):
         agent = create_execution(self.db, kind="test_agent")

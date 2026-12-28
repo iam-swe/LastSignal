@@ -1,12 +1,13 @@
 """Run the ten AAIF integrations against a synthetic release."""
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import asdict
 from pathlib import Path
 import os
 import secrets
 import shutil
+import signal
 import socket
 from string import Template
 import subprocess
@@ -18,13 +19,14 @@ from uuid import uuid4
 import httpx
 import uvicorn
 from mcp.shared.exceptions import McpError
+from opensandbox import SandboxManager
 from opensandbox.config import ConnectionConfig
 
 from cancellation import cancel_a2a_task, cancel_tree
 from demo import ROOT, eventually, free_port, mcp_session, port_open, release_arguments, stop_process, tool_output
 from ledger import (
-    check_release_grant, create_authorized_execution, create_execution, effect_seq, get_execution, get_state, init_db,
-    mark_controller_cancelled, observations, release_test_gate, transition_execution,
+    check_release_grant, connect, create_authorized_execution, create_execution, effect_seq, get_execution, get_state,
+    init_db, mark_controller_cancelled, observations, record, release_test_gate, transition_execution,
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
 from aaif_integration.delegation import (
@@ -125,8 +127,12 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
 
 async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
-    missing_handle: bool = False,
+    missing_handle: bool = False, before_send: bool = False,
 ) -> dict:
+    if before_send:
+        if revoke_native is not None:
+            raise ValueError("The before-send crash has no revocation comparison")
+        missing_handle = True
     if sum((fault is not None, lost_reply, missing_handle or revoke_native is not None)) > 1:
         raise ValueError("Choose one live cancellation schedule")
     gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
@@ -157,6 +163,8 @@ async def run_scenario(
             other_id, late_id = "release-unrelated", "release-late-proposal"
         else:
             running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
+        # The target of the before-send test never becomes a reviewable job.
+        review_id = other_id if before_send else running_id
 
         names = ("primary", "fallback") if missing_handle else ("primary", "fallback", "a2a")
         local = {name: stack.enter_context(new_listener()) for name in names}
@@ -169,7 +177,8 @@ async def run_scenario(
         if native:
             listener = stack.enter_context(new_listener())
             native_port = listener.getsockname()[1]
-            app = native_release_app(db, drop_creation_reply_for=running_id if missing_handle else None)
+            drop_creation_reply = missing_handle and not before_send
+            app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None)
             await stack.enter_async_context(serve(app, listener))
             task_http = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=20))
             native_tasks = NativeTaskClient(task_http, f"{local_url(gateway_port)}/tasks-{route_token}")
@@ -178,7 +187,7 @@ async def run_scenario(
                 task_status_policy=MASK_TASK_STATUS if lost_reply else "",
             ).rstrip()
 
-        async def submit_native_release() -> str:
+        async def submit_native_release(_message_id: str) -> str:
             await native_tasks.discover()
             return await native_tasks.start(release_arguments(running_id, agent.execution_id, authority.grant))
 
@@ -206,7 +215,7 @@ async def run_scenario(
 
         mcp_env = {
             **os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_PORT": str(mcp_port),
-            "LASTSIGNAL_REQUIRE_AUTHORITY": "1", "LASTSIGNAL_AAIF_REVIEW_ID": running_id,
+            "LASTSIGNAL_REQUIRE_AUTHORITY": "1", "LASTSIGNAL_AAIF_REVIEW_ID": review_id,
         }
         mcp_env.pop("LASTSIGNAL_A2A_EXECUTION", None)
         await launch(stack, directory, "mcp", [sys.executable, str(ROOT / "mcp_server.py")],
@@ -229,8 +238,9 @@ async def run_scenario(
             worker_env.update(LASTSIGNAL_DESTINATION_OPERATION=running_id, LASTSIGNAL_DESTINATION_URL=destination_url,
                               LASTSIGNAL_DESTINATION_WRITE_TOKEN=write_token)
         async def start_worker():
-            return await launch(stack, directory, "worker", [sys.executable, str(ROOT / "worker.py"), "--jobs", "2"],
-                                env=worker_env)
+            job_count = "1" if before_send else "2"
+            command = [sys.executable, str(ROOT / "worker.py"), "--jobs", job_count]
+            return await launch(stack, directory, "worker", command, env=worker_env)
 
         worker = None if missing_handle else await start_worker()
         grpc_server, policy_port, policy = await start_policy(db)
@@ -273,7 +283,7 @@ async def run_scenario(
             if not any(tool.name.endswith("review_release") for tool in available.tools):
                 raise RuntimeError(f"Review tool is missing from agentgateway: {[tool.name for tool in available.tools]}")
             cancel_name = next(tool.name for tool in available.tools if tool.name.endswith("cancel_release"))
-            restricted = await session.call_tool(cancel_name, {"execution_id": running_id})
+            restricted = await session.call_tool(cancel_name, {"execution_id": review_id})
             if not restricted.isError or "only permits release review" not in str(restricted.content):
                 raise RuntimeError("Goose review route admitted a control operation")
 
@@ -285,18 +295,37 @@ async def run_scenario(
                     "LASTSIGNAL_SANDBOX_DOMAIN": f"127.0.0.1:{sandbox_port}", "LASTSIGNAL_SANDBOX_KEY": sandbox_key,
                     "LASTSIGNAL_DELEGATE_OPERATION": running_id, "LASTSIGNAL_DELEGATE_MCP_URL": native_tasks.url,
                     "LASTSIGNAL_DELEGATE_EPOCH": str(authority.grant.epoch), "LASTSIGNAL_DELEGATE_GRANT": authority.grant.token,
+                    "LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND": "1" if before_send else "0",
                 }
                 delegate_command = [sys.executable, "-m", "aaif_integration.restart_delegate"]
                 original = await launch(stack, directory, "a2a-original", delegate_command, env=delegate_env, port=a2a_port)
                 message_id = str(uuid4())
                 task_id = await delegate_test(client, a2a_base, message_id=message_id)
-                original_task = await read_task_in_state(client, a2a_url, task_id, "failed", timeout=145)
+                if before_send:
+                    await eventually(lambda: read_intent(db, running_id) is not None or original.poll() is not None,
+                                     timeout=145)
+                    original_task = await read_task_in_state(client, a2a_url, task_id, "submitted")
+                else:
+                    original_task = await read_task_in_state(client, a2a_url, task_id, "failed", timeout=145)
                 original_intent = read_intent(db, running_id)
-                attempts_before_restart = policy.release_submission_attempts.total()
-                if (original_intent is None or original_intent["task_handle"] is not None or original_task.get("artifacts")
-                        or get_state(db, running_id) != "queued"):
-                    raise RuntimeError("Expected a queued release whose MCP creation reply never reached the delegate")
-                await asyncio.to_thread(stop_process, original)
+                attempts_before_restart = policy.release_submission_attempts[running_id]
+                expected_attempts, expected_job = (0, None) if before_send else (1, "queued")
+                if (original_intent is None or original_intent["message_id"] != message_id
+                        or original_intent["task_handle"] is not None or original_task.get("artifacts")
+                        or attempts_before_restart != expected_attempts or get_state(db, running_id) != expected_job):
+                    raise RuntimeError("The dispatch ledger did not match the injected restart boundary")
+                if before_send:
+                    original.kill()
+                    await asyncio.to_thread(original.wait, 5)
+                    # A forced process exit skips the delegate's sandbox cleanup.
+                    async with await SandboxManager.create(connection_config=sandbox_connection) as manager:
+                        await manager.kill_sandbox(sandbox_handle(db, sandbox.execution_id))
+                    transition_execution(db, sandbox.execution_id, "cancelled")
+                    with closing(connect(db)) as conn, conn:
+                        record(conn, sandbox.execution_id, "sandbox_termination_accepted")
+                    delegate_env["LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND"] = "0"
+                else:
+                    await asyncio.to_thread(stop_process, original)
                 restarted = await launch(stack, directory, "a2a-restarted", delegate_command, env=delegate_env, port=a2a_port)
                 check_release_grant(db, agent.execution_id, authority.grant)
                 recovery_task_id = await delegate_test(client, a2a_base, message_id=message_id)
@@ -305,7 +334,7 @@ async def run_scenario(
                                            if artifact.get("name") == RECOVERY_ARTIFACT for part in artifact["parts"]
                                            if part.get("kind") == "data"), None)
                 check_release_grant(db, agent.execution_id, authority.grant)
-                attempts_after_restart = policy.release_submission_attempts.total()
+                attempts_after_restart = policy.release_submission_attempts[running_id]
                 await submit_unrelated_release()
             else:
                 task_id = await delegate_test(client, a2a_base)
@@ -355,7 +384,7 @@ async def run_scenario(
                 await wait_for_model(cancel_stream, cancel_model_started)
                 controller.cancel()
                 await asyncio.gather(controller, return_exceptions=True)
-                mark_controller_cancelled(db, running_id)
+                mark_controller_cancelled(db, root_id if before_send else running_id)
                 transition_execution(db, root_id, "cancelled")
 
                 async def revoke() -> int:
@@ -461,7 +490,7 @@ async def run_scenario(
                     }
                 if missing_handle:
                     worker = await start_worker()
-                if not lost_reply:
+                if not lost_reply and not before_send:
                     release_test_gate(db, running_id)
                 release_test_gate(db, other_id)
                 await eventually(lambda: worker.poll() is not None)
@@ -583,59 +612,81 @@ async def run_scenario(
                     events = observations(db, running_id)
                     kinds = [event["kind"] for event in events]
                     sequence = {event["kind"]: event["seq"] for event in events}
-                    stop = sequence["controller_cancelled"]
+                    stop = receipt.local_stop_seq
                     denial = sequence.get("effect_denied")
                     commit = effect_seq(db, running_id)
                     target_state = get_state(db, running_id)
                     intent = read_intent(db, running_id)
-                    release = next(op for op in receipt.operations if op.execution_id == running_id)
                     sandbox_checks = observations(db, sandbox.execution_id)
-                    protected = revoke_native is not False
-                    outcome_seq = denial if protected else commit
-                    queued_until_stop = (
-                        queued_before_worker_start
-                        and sequence["delegate_replayed_intent_without_redispatch"] < stop < sequence["worker_claimed"]
-                        and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds
-                    )
-                    if protected:
-                        outcome_checks["queued_write_blocked_after_revocation"] = (
-                            queued_until_stop and commit is None and revoked_seq is not None and denial is not None
-                            and stop < revoked_seq < sequence["worker_claimed"] < denial
-                        )
-                    else:
+                    if before_send:
                         outcome_checks = {
-                            "late_tool_proposal_rejected": result.isError and get_execution(db, late_id) is None
-                            and policy.denials == 0 and late_id in policy.admitted_release_ids,
-                            "queued_write_committed_after_stop": queued_until_stop and target_state == "committed"
-                            and revoked_seq is None and denial is None and commit is not None
-                            and sequence["worker_claimed"] < commit == sequence.get("effect_committed"),
+                            "late_response_denied_at_gateway": late_denied,
+                            "delegate_crashed_before_mcp_submission": original.returncode == -signal.SIGKILL
+                            and attempts_before_restart == 0
+                            and sequence["delegate_dispatch_intent_saved"]
+                            < sequence["delegate_replayed_intent_without_redispatch"] < stop
+                            and "mcp_task_creation_reply_lost" not in kinds,
+                            "target_release_never_accepted_or_committed": get_execution(db, running_id) is None
+                            and commit is None and "worker_claimed" not in kinds and "mcp_task_cancel_received" not in kinds
+                            and all(op.execution_id != running_id for op in receipt.operations),
+                            "receipt_preserves_missing_task_uncertainty": receipt.verdict == "indeterminate"
+                            and runtime[agent.execution_id].state == "unknown",
                         }
+                    else:
+                        release = next(op for op in receipt.operations if op.execution_id == running_id)
+                        protected = revoke_native is not False
+                        outcome_seq = denial if protected else commit
+                        queued_until_stop = (
+                            queued_before_worker_start
+                            and sequence["delegate_replayed_intent_without_redispatch"] < stop < sequence["worker_claimed"]
+                            and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds
+                        )
+                        if protected:
+                            outcome_checks["queued_write_blocked_after_revocation"] = (
+                                queued_until_stop and commit is None and revoked_seq is not None and denial is not None
+                                and stop < revoked_seq < sequence["worker_claimed"] < denial
+                            )
+                        else:
+                            outcome_checks = {
+                                "late_tool_proposal_rejected": result.isError and get_execution(db, late_id) is None
+                                and policy.denials == 0 and late_id in policy.admitted_release_ids,
+                                "queued_write_committed_after_stop": queued_until_stop and target_state == "committed"
+                                and revoked_seq is None and denial is None and commit is not None
+                                and sequence["worker_claimed"] < commit == sequence.get("effect_committed"),
+                            }
+                        outcome_checks.update({
+                            "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
+                            "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
+                            "mcp_creation_reply_lost_before_handle_persisted": not original_task.get("artifacts")
+                            and sequence["delegate_dispatch_intent_saved"] < sequence["job_accepted"]
+                            < sequence["mcp_task_creation_reply_lost"] < sequence["delegate_replayed_intent_without_redispatch"],
+                            "receipt_preserves_missing_task_uncertainty": (
+                                receipt.verdict == ("indeterminate" if protected else "effect_committed_after_stop")
+                                and release.runtime.state == "unknown"
+                                and release.effect.state == ("prevented" if protected else "committed_after_stop")
+                                and outcome_seq is not None and release.effect.seq == outcome_seq
+                            ),
+                        })
                     outcome_checks.update({
-                        "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
-                        "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
                         "a2a_sandbox_command_verified": any(e["kind"] == "sandbox_test_passed" for e in sandbox_checks),
                         "a2a_delegate_restarted": original.poll() is not None and original.pid != restarted.pid
                         and task_id != recovery_task_id and runtime[agent.execution_id].state == "unknown"
                         and runtime[agent.execution_id].reason == "Remote task was not found",
-                        "mcp_creation_reply_lost_before_handle_persisted": intent == original_intent
-                        and intent["task_handle"] is None and not original_task.get("artifacts")
-                        and sequence["delegate_dispatch_intent_saved"] < sequence["job_accepted"]
-                        < sequence["mcp_task_creation_reply_lost"] < sequence["delegate_replayed_intent_without_redispatch"],
                         "recovery_without_redispatch": recovered_dispatch == {
-                            "operation_id": running_id, "dispatch": "held", "mcp_task_handle_persisted": False,
-                        } and attempts_before_restart == attempts_after_restart == policy.release_submission_attempts[running_id] == 1
-                        and kinds.count("job_accepted") == 1 and kinds.count("delegate_replayed_intent_without_redispatch") == 1,
-                        "receipt_preserves_missing_task_uncertainty": (
-                            receipt.verdict == ("indeterminate" if protected else "effect_committed_after_stop")
-                            and release.runtime.state == "unknown"
-                            and release.effect.state == ("prevented" if protected else "committed_after_stop")
-                            and outcome_seq is not None and release.effect.seq == outcome_seq
-                        ),
+                            "operation_id": running_id, "dispatch": "held", "acceptance": "unknown",
+                            "mcp_task_handle_persisted": False,
+                        } and intent == original_intent and intent["task_handle"] is None
+                        and attempts_before_restart == attempts_after_restart == policy.release_submission_attempts[running_id]
+                        and attempts_before_restart == kinds.count("job_accepted") == expected_attempts
+                        and kinds.count("delegate_replayed_intent_without_redispatch") == 1,
                     })
                     experiment = {"missing_handle": {
                         "operation_id": running_id, "a2a_message_id": message_id, "original_a2a_task_id": task_id,
                         "recovery_a2a_task_id": recovery_task_id, "original_delegate_pid": original.pid,
                         "restarted_delegate_pid": restarted.pid, "mcp_protocol_version": PROTOCOL,
+                        "fault_window": "before_send" if before_send else "after_acceptance",
+                        "original_delegate_exit_code": original.returncode,
+                        "reviewed_release_id": review_id,
                         "recovery_artifact": recovered_dispatch, "mcp_task_handle_persisted": intent["task_handle"] is not None,
                         "submission_attempts_before_restart": attempts_before_restart,
                         "submission_attempts_after_restart": attempts_after_restart,

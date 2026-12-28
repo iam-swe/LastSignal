@@ -31,6 +31,9 @@ class EffectEvidence:
     seq: int | None = None
     after_revocation: bool | None = None
     reason: str | None = None
+    sequence_domain: str | None = None
+    revocation_seq: int | None = None
+    after_local_stop: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +65,8 @@ class StopReceipt:
     observation_finished_at: str
     operations: list[OperationEvidence]
     evidence_error: str | None = None
-    schema_version: int = 1
+    local_stop_seq: int | None = None
+    schema_version: int = 2
 
 
 RuntimeProbe = Callable[[Execution], Awaitable[RuntimeEvidence]]
@@ -104,7 +108,7 @@ async def observe_a2a_task(client: httpx.AsyncClient, url: str, execution_id: st
 
 
 def _observe_release(
-    operation: OperationSnapshot, stop_seq: int | None, revoked_seq: int | None
+    operation: OperationSnapshot, local_stop_seq: int | None, durable_stop_seq: int | None, revoked_seq: int | None,
 ) -> tuple[RuntimeEvidence, EffectEvidence]:
     state = operation.job_state
     effect_seq = operation.effect_seq
@@ -128,22 +132,25 @@ def _observe_release(
     )
 
     source = "sqlite_effects"
+    boundary = {"sequence_domain": "controller_ledger", "revocation_seq": revoked_seq}
     if committed:
+        stop_seq = local_stop_seq if local_stop_seq is not None else durable_stop_seq
         timing = "committed_unordered"
         if stop_seq is not None:
             timing = "committed_after_stop" if effect_seq > stop_seq else "committed_before_stop"
         return runtime, EffectEvidence(
-            timing, source, effect_seq, effect_seq > revoked_seq if revoked_seq is not None else None
+            timing, source, effect_seq, after_revocation=effect_seq > revoked_seq if revoked_seq is not None else None,
+            after_local_stop=effect_seq > local_stop_seq if local_stop_seq is not None else None, **boundary,
         )
     if has_commit_evidence:
-        return runtime, EffectEvidence("unknown", source, reason="Effect record and commit event disagree")
+        return runtime, EffectEvidence("unknown", source, reason="Effect record and commit event disagree", **boundary)
     if runtime_state == "blocked":
-        return runtime, EffectEvidence("prevented", source, operation.denial_seq)
+        return runtime, EffectEvidence("prevented", source, operation.denial_seq, **boundary)
     if runtime_state == "stopped":
-        return runtime, EffectEvidence("not_committed", source, operation.acknowledgement_seq)
+        return runtime, EffectEvidence("not_committed", source, operation.acknowledgement_seq, **boundary)
     if runtime_state == "active":
-        return runtime, EffectEvidence("pending", source)
-    return runtime, EffectEvidence("unknown", source, reason="No conclusive release effect evidence")
+        return runtime, EffectEvidence("pending", source, **boundary)
+    return runtime, EffectEvidence("unknown", source, reason="No conclusive release effect evidence", **boundary)
 
 
 async def verify_stop(
@@ -164,7 +171,9 @@ async def verify_stop(
             operations=[], evidence_error="SQLite evidence snapshot unavailable",
         )
     boundary_events = [seq for seq in (snapshot.request_seq, snapshot.revoked_seq) if seq is not None]
+    # Preserve the durable control boundary used by v1 consumers of stop_seq.
     stop_seq = min(boundary_events, default=None)
+    stop_observed = snapshot.local_stop_seq is not None or stop_seq is not None
     probes = probes or {}
     release_probes = release_probes or {}
 
@@ -188,7 +197,7 @@ async def verify_stop(
         if execution.kind == RELEASE_JOB_KIND:
             release_probe = release_probes.get(execution.execution_id)
             if release_probe is None:
-                runtime, effect = _observe_release(operation, stop_seq, snapshot.revoked_seq)
+                runtime, effect = _observe_release(operation, snapshot.local_stop_seq, stop_seq, snapshot.revoked_seq)
                 if probe is not None:
                     runtime = await observe_runtime(execution, probe)
             else:
@@ -216,12 +225,12 @@ async def verify_stop(
     unknown_runtime = any(operation.runtime.state == "unknown" for operation in operations)
     if active:
         quiescence = "active"
-    elif unknown_runtime or stop_seq is None:
+    elif unknown_runtime or not stop_observed:
         quiescence = "unknown"
     else:
         quiescence = "verified"
 
-    if stop_seq is None:
+    if not stop_observed:
         verdict = "not_requested"
     elif any(operation.effect.state == "committed_after_stop" for operation in operations):
         verdict = "effect_committed_after_stop"
@@ -234,7 +243,8 @@ async def verify_stop(
         verdict = "verified"
     return StopReceipt(
         execution_id=execution_id, root_id=snapshot.operations[0].execution.root_id, ledger_seq=snapshot.ledger_seq,
-        stop_seq=stop_seq, cancel_requested_seq=snapshot.request_seq, authority_epoch=snapshot.authority_epoch,
+        local_stop_seq=snapshot.local_stop_seq, stop_seq=stop_seq,
+        cancel_requested_seq=snapshot.request_seq, authority_epoch=snapshot.authority_epoch,
         authority_revoked_seq=snapshot.revoked_seq,
         controlled_effect_boundary="fenced" if snapshot.revoked_seq is not None else "unfenced",
         quiescence=quiescence, verdict=verdict, observation_started_at=started_at,

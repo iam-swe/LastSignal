@@ -54,6 +54,7 @@ class OperationSnapshot:
 @dataclass(frozen=True, slots=True)
 class StopSnapshot:
     operations: list[OperationSnapshot]
+    local_stop_seq: int | None
     request_seq: int | None
     authority_epoch: int | None
     revoked_seq: int | None
@@ -343,6 +344,8 @@ def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
             SUBTREE_CTE + """
             SELECT executions.*, jobs.state AS job_state, effects.commit_seq AS effect_seq,
                    cancellation_requests.request_seq, cancellation_requests.release_delivery_seq,
+                   (SELECT MIN(seq) FROM events
+                    WHERE execution_id = executions.execution_id AND kind = 'controller_cancelled') AS local_stop_seq,
                    (SELECT MAX(seq) FROM events
                     WHERE execution_id = executions.execution_id
                       AND kind = 'cancellation_acknowledged') AS acknowledgement_seq,
@@ -362,7 +365,7 @@ def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
         ).fetchall()
         if not rows:
             raise ValueError(f"Unknown execution: {execution_id}")
-        request_seq = conn.execute(
+        control = conn.execute(
             """
             WITH RECURSIVE ancestors(execution_id, parent_id) AS (
                 SELECT execution_id, parent_id FROM executions WHERE execution_id = ?
@@ -370,10 +373,12 @@ def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
                 SELECT parent.execution_id, parent.parent_id
                 FROM executions AS parent JOIN ancestors ON parent.execution_id = ancestors.parent_id
             )
-            SELECT MIN(request_seq) FROM ancestors JOIN cancellation_requests USING (execution_id)
+            SELECT MIN(request_seq) AS request_seq, MIN(events.seq) AS local_stop_seq
+            FROM ancestors LEFT JOIN cancellation_requests USING (execution_id)
+            LEFT JOIN events ON events.execution_id = ancestors.execution_id AND events.kind = 'controller_cancelled'
             """,
             (execution_id,),
-        ).fetchone()[0]
+        ).fetchone()
         authority = conn.execute(
             "SELECT epoch, revoked_seq FROM execution_authorities WHERE root_id = ?",
             (rows[0]["root_id"],),
@@ -394,8 +399,10 @@ def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
         )
         for row in rows
     ]
+    local_stops = [control["local_stop_seq"], *(row["local_stop_seq"] for row in rows)]
     return StopSnapshot(
-        operations, request_seq, authority["epoch"] if authority else None,
+        operations, min((seq for seq in local_stops if seq is not None), default=None),
+        control["request_seq"], authority["epoch"] if authority else None,
         authority["revoked_seq"] if authority else None, ledger_seq,
     )
 

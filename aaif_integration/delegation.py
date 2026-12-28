@@ -31,7 +31,7 @@ RELEASE_ARTIFACT = "lastsignal-release-task"
 class SandboxTestAgent(AgentExecutor):
     def __init__(
         self, db: Path, agent_id: str, sandbox_id: str, connection: ConnectionConfig, *,
-        submit_release: Callable[[], Awaitable[str]] | None = None,
+        submit_release: Callable[[str], Awaitable[str]] | None = None,
     ):
         self.db = db
         self.agent_id = agent_id
@@ -58,6 +58,7 @@ class SandboxTestAgent(AgentExecutor):
             conn.execute("INSERT INTO integration_handles VALUES (?, ?)", (execution_id, remote_id))
 
     async def execute(self, context: RequestContext, queue: EventQueue) -> None:
+        message_id = context.message.message_id
         task = new_task(context.message)
         if self.task_id is not None:
             raise RuntimeError("This episode already has a delegated A2A task")
@@ -87,7 +88,7 @@ class SandboxTestAgent(AgentExecutor):
             if not self.command_verified:
                 raise RuntimeError("The fixed synthetic test command did not complete")
             if self.submit_release is not None:
-                release_task_id = await self.submit_release()
+                release_task_id = await self.submit_release(message_id)
                 await updater.add_artifact(
                     name=RELEASE_ARTIFACT, parts=[Part(root=DataPart(data={"mcp_task_id": release_task_id}))],
                 )

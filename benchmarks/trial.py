@@ -202,7 +202,7 @@ class Trial:
             evidence = await self.receipt()
             reported = evidence.verdict
             claims_success = reported == "verified"
-            report_boundary = evidence.stop_seq
+            report_boundary = evidence.local_stop_seq if evidence.local_stop_seq is not None else evidence.stop_seq
         else:
             # Model an optimistic UI based on the signals available to each baseline.
             claims_success = not self.mode.dispatch or all(item["delivery"] == "responded" for item in self.delivery)

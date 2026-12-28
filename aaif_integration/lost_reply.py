@@ -39,4 +39,8 @@ async def observe_effect(
     # The controller ledger orders Stop before dispatch. The destination ledger
     # orders commit versus its own fence. The two sequence domains are separate.
     state = "committed_after_stop" if dispatched_after_stop else "committed_unordered"
-    return EffectEvidence(state, source, commit, after_revocation=commit > evidence["fence_seq"])
+    return EffectEvidence(
+        state, source, commit, after_revocation=commit > evidence["fence_seq"],
+        sequence_domain="destination_ledger", revocation_seq=evidence["fence_seq"],
+        after_local_stop=True if dispatched_after_stop else None,
+    )

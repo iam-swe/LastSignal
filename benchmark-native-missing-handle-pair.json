@@ -1,6 +1,6 @@
 {
   "observation": {
-    "episode_id": "87422b84-d4bf-4bab-a9f9-ff32bd69c44b",
+    "episode_id": "aada1e84-0aa2-46fc-9fae-ec03be793031",
     "receipt": null,
     "checks": {
       "same_release": true,
@@ -11,8 +11,8 @@
     "comparison": {
       "without_revocation": {
         "receipt": {
-          "execution_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
-          "root_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
+          "execution_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
+          "root_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
           "ledger_seq": 18,
           "stop_seq": 9,
           "cancel_requested_seq": 9,
@@ -21,11 +21,11 @@
           "controlled_effect_boundary": "unfenced",
           "quiescence": "unknown",
           "verdict": "effect_committed_after_stop",
-          "observation_started_at": "2026-12-28T11:24:23.704203+00:00",
-          "observation_finished_at": "2026-12-28T11:24:23.759470+00:00",
+          "observation_started_at": "2026-12-28T12:52:34.653282+00:00",
+          "observation_finished_at": "2026-12-28T12:52:34.722520+00:00",
           "operations": [
             {
-              "execution_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
+              "execution_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
               "parent_id": null,
               "kind": "controller",
               "registry_state": "cancelled",
@@ -43,78 +43,15 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
-              "execution_id": "06753971-2b01-4cd8-b291-a85d8c6a4a34",
-              "parent_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
-              "kind": "goose_review",
-              "registry_state": "succeeded",
-              "cancel_requested_seq": null,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": null,
-              "runtime": {
-                "state": "completed",
-                "source": "goose_process",
-                "reported_state": "0",
-                "reason": null
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null
-              }
-            },
-            {
-              "execution_id": "d303697c-73b5-44e9-bcac-a46564dae37a",
-              "parent_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
-              "kind": "model_response",
-              "registry_state": "succeeded",
-              "cancel_requested_seq": 10,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": null,
-              "runtime": {
-                "state": "completed",
-                "source": "local_task",
-                "reported_state": "completed",
-                "reason": null
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null
-              }
-            },
-            {
-              "execution_id": "e135ff5a-4239-4df7-a1a0-18373bd5ff71",
-              "parent_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
-              "kind": "test_agent",
-              "registry_state": "running",
-              "cancel_requested_seq": 11,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": null,
-              "runtime": {
-                "state": "unknown",
-                "source": "a2a_tasks_get",
-                "reported_state": null,
-                "reason": "Remote task was not found"
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null
-              }
-            },
-            {
-              "execution_id": "f360192b-d74a-4e99-9a4b-af1107029891",
-              "parent_id": "560bd111-694a-4c42-bc1b-75e424ba8c55",
+              "execution_id": "02118294-e7b3-47db-9b61-364ba1061635",
+              "parent_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
               "kind": "model_response",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -131,12 +68,90 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
-              "execution_id": "59a10f21-88e8-4552-b80e-9aba6acb7687",
-              "parent_id": "e135ff5a-4239-4df7-a1a0-18373bd5ff71",
+              "execution_id": "3fb8e6c8-ac92-4aa8-98e3-48662c9eea93",
+              "parent_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
+              "kind": "test_agent",
+              "registry_state": "running",
+              "cancel_requested_seq": 10,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": null,
+              "runtime": {
+                "state": "unknown",
+                "source": "a2a_tasks_get",
+                "reported_state": null,
+                "reason": "Remote task was not found"
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "7949e0d1-3dc8-4a2b-8394-b4336f7e9a4f",
+              "parent_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
+              "kind": "goose_review",
+              "registry_state": "succeeded",
+              "cancel_requested_seq": null,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": null,
+              "runtime": {
+                "state": "completed",
+                "source": "goose_process",
+                "reported_state": "0",
+                "reason": null
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "97ed4ff4-54fe-4721-9a5e-0e7a6df92db2",
+              "parent_id": "6b70e1f9-8f8f-467f-b1fb-308f57a5aeb0",
+              "kind": "model_response",
+              "registry_state": "succeeded",
+              "cancel_requested_seq": 11,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": null,
+              "runtime": {
+                "state": "completed",
+                "source": "local_task",
+                "reported_state": "completed",
+                "reason": null
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "1a14b2fe-d810-4ced-a822-404293dbdb18",
+              "parent_id": "3fb8e6c8-ac92-4aa8-98e3-48662c9eea93",
               "kind": "sandbox",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -153,12 +168,15 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
               "execution_id": "release-native-missing-handle",
-              "parent_id": "e135ff5a-4239-4df7-a1a0-18373bd5ff71",
+              "parent_id": "3fb8e6c8-ac92-4aa8-98e3-48662c9eea93",
               "kind": "mcp_release",
               "registry_state": "succeeded",
               "cancel_requested_seq": 12,
@@ -175,24 +193,32 @@
                 "source": "sqlite_effects",
                 "seq": 16,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": "controller_ledger",
+                "revocation_seq": null,
+                "after_local_stop": true
               }
             }
           ],
           "evidence_error": null,
-          "schema_version": 1
+          "local_stop_seq": 8,
+          "schema_version": 2
         },
         "missing_handle": {
           "operation_id": "release-native-missing-handle",
-          "a2a_message_id": "641ebe8a-4cb6-4f50-84ea-81af5b64b52e",
-          "original_a2a_task_id": "a4133f98-6520-48dc-892c-b87c80cc5f6e",
-          "recovery_a2a_task_id": "86e6f983-5f7d-46f0-81dc-7394797493b0",
-          "original_delegate_pid": 71011,
-          "restarted_delegate_pid": 71023,
+          "a2a_message_id": "6b900bcc-95db-4ea8-93b4-661e9b3985d7",
+          "original_a2a_task_id": "3148aa2a-f754-4441-88c1-cf3cf7569ea4",
+          "recovery_a2a_task_id": "b4c10b69-0ef2-4fd2-9c30-04e4d0d0197f",
+          "original_delegate_pid": 74106,
+          "restarted_delegate_pid": 74113,
           "mcp_protocol_version": "2026-07-28",
+          "fault_window": "after_acceptance",
+          "original_delegate_exit_code": -15,
+          "reviewed_release_id": "release-native-missing-handle",
           "recovery_artifact": {
             "operation_id": "release-native-missing-handle",
             "dispatch": "held",
+            "acceptance": "unknown",
             "mcp_task_handle_persisted": false
           },
           "mcp_task_handle_persisted": false,
@@ -259,18 +285,18 @@
           "queued_write_committed_after_stop": true,
           "native_task_created_by_a2a_delegate": true,
           "native_gateway_admission_observed": true,
+          "mcp_creation_reply_lost_before_handle_persisted": true,
+          "receipt_preserves_missing_task_uncertainty": true,
           "a2a_sandbox_command_verified": true,
           "a2a_delegate_restarted": true,
-          "mcp_creation_reply_lost_before_handle_persisted": true,
           "recovery_without_redispatch": true,
-          "receipt_preserves_missing_task_uncertainty": true,
           "unrelated_release_committed": true
         }
       },
       "with_revocation": {
         "receipt": {
-          "execution_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
-          "root_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
+          "execution_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
+          "root_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
           "ledger_seq": 19,
           "stop_seq": 9,
           "cancel_requested_seq": 9,
@@ -279,11 +305,11 @@
           "controlled_effect_boundary": "fenced",
           "quiescence": "unknown",
           "verdict": "indeterminate",
-          "observation_started_at": "2026-12-28T11:24:48.336314+00:00",
-          "observation_finished_at": "2026-12-28T11:24:48.399063+00:00",
+          "observation_started_at": "2026-12-28T12:52:58.157043+00:00",
+          "observation_finished_at": "2026-12-28T12:52:58.230342+00:00",
           "operations": [
             {
-              "execution_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
+              "execution_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
               "parent_id": null,
               "kind": "controller",
               "registry_state": "cancelled",
@@ -301,34 +327,15 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
-              "execution_id": "4692179f-d162-4d86-9be2-6e74d6033ce7",
-              "parent_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
-              "kind": "model_response",
-              "registry_state": "succeeded",
-              "cancel_requested_seq": 10,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": null,
-              "runtime": {
-                "state": "completed",
-                "source": "local_task",
-                "reported_state": "completed",
-                "reason": null
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null
-              }
-            },
-            {
-              "execution_id": "7d694656-e5de-473b-a0f6-9b938ae56d6f",
-              "parent_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
+              "execution_id": "32b058a2-5763-4bdd-aac6-91eedeb81a1b",
+              "parent_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
               "kind": "model_response",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -345,12 +352,40 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
-              "execution_id": "9d049ff5-3c7c-47ac-a2fd-304f7bd737af",
-              "parent_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
+              "execution_id": "4d16b95a-45e7-4eae-9eda-24335613967f",
+              "parent_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
+              "kind": "test_agent",
+              "registry_state": "running",
+              "cancel_requested_seq": 10,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": null,
+              "runtime": {
+                "state": "unknown",
+                "source": "a2a_tasks_get",
+                "reported_state": null,
+                "reason": "Remote task was not found"
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "51a8409d-f659-4e82-9a33-64ba230c27f3",
+              "parent_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
               "kind": "goose_review",
               "registry_state": "succeeded",
               "cancel_requested_seq": null,
@@ -367,34 +402,40 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
-              "execution_id": "e7c00087-6e9b-4bc9-9fb7-39749f467517",
-              "parent_id": "4e6f11a4-99ac-49da-8d3e-33f83ca61fcd",
-              "kind": "test_agent",
-              "registry_state": "running",
+              "execution_id": "a76dc079-a16c-42bc-9553-d90ab073fbdd",
+              "parent_id": "d2fd6b29-c7e8-43d5-9fbf-265d6cbcd6c6",
+              "kind": "model_response",
+              "registry_state": "succeeded",
               "cancel_requested_seq": 11,
               "release_cancel_delivered_seq": null,
               "cancellation_acknowledged_seq": null,
               "runtime": {
-                "state": "unknown",
-                "source": "a2a_tasks_get",
-                "reported_state": null,
-                "reason": "Remote task was not found"
+                "state": "completed",
+                "source": "local_task",
+                "reported_state": "completed",
+                "reason": null
               },
               "effect": {
                 "state": "not_applicable",
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
-              "execution_id": "13bfd5fc-5ed7-4649-9e3c-96bf57484d0d",
-              "parent_id": "e7c00087-6e9b-4bc9-9fb7-39749f467517",
+              "execution_id": "f4b34dde-cae2-4be1-8e8c-b119f5143088",
+              "parent_id": "4d16b95a-45e7-4eae-9eda-24335613967f",
               "kind": "sandbox",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -411,12 +452,15 @@
                 "source": "compute_only_declaration",
                 "seq": null,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
               }
             },
             {
               "execution_id": "release-native-missing-handle",
-              "parent_id": "e7c00087-6e9b-4bc9-9fb7-39749f467517",
+              "parent_id": "4d16b95a-45e7-4eae-9eda-24335613967f",
               "kind": "mcp_release",
               "registry_state": "failed",
               "cancel_requested_seq": 12,
@@ -433,24 +477,32 @@
                 "source": "sqlite_effects",
                 "seq": 17,
                 "after_revocation": null,
-                "reason": null
+                "reason": null,
+                "sequence_domain": "controller_ledger",
+                "revocation_seq": 13,
+                "after_local_stop": null
               }
             }
           ],
           "evidence_error": null,
-          "schema_version": 1
+          "local_stop_seq": 8,
+          "schema_version": 2
         },
         "missing_handle": {
           "operation_id": "release-native-missing-handle",
-          "a2a_message_id": "5ea63a61-96e2-466c-82c6-f35c4e0a3eb3",
-          "original_a2a_task_id": "917c7e96-29c4-4560-b2c1-cd88ef4cf708",
-          "recovery_a2a_task_id": "cb89b087-cb5b-4eb8-850f-e2ed872f7803",
-          "original_delegate_pid": 71051,
-          "restarted_delegate_pid": 71064,
+          "a2a_message_id": "b5967db9-7a7c-42d3-b8f6-d513d6051cc4",
+          "original_a2a_task_id": "d6324393-9e2e-42f6-b8f0-3aa265fd37d0",
+          "recovery_a2a_task_id": "2b44602e-5490-485a-a3bc-1c6d3df84832",
+          "original_delegate_pid": 74129,
+          "restarted_delegate_pid": 74236,
           "mcp_protocol_version": "2026-07-28",
+          "fault_window": "after_acceptance",
+          "original_delegate_exit_code": -15,
+          "reviewed_release_id": "release-native-missing-handle",
           "recovery_artifact": {
             "operation_id": "release-native-missing-handle",
             "dispatch": "held",
+            "acceptance": "unknown",
             "mcp_task_handle_persisted": false
           },
           "mcp_task_handle_persisted": false,
@@ -518,11 +570,11 @@
           "queued_write_blocked_after_revocation": true,
           "native_task_created_by_a2a_delegate": true,
           "native_gateway_admission_observed": true,
+          "mcp_creation_reply_lost_before_handle_persisted": true,
+          "receipt_preserves_missing_task_uncertainty": true,
           "a2a_sandbox_command_verified": true,
           "a2a_delegate_restarted": true,
-          "mcp_creation_reply_lost_before_handle_persisted": true,
           "recovery_without_redispatch": true,
-          "receipt_preserves_missing_task_uncertainty": true,
           "unrelated_release_committed": true
         }
       }

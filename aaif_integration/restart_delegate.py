@@ -40,12 +40,12 @@ def sandbox_handle(db: Path, execution_id: str) -> str:
 
 class RestartableReleaseAgent(SandboxTestAgent):
     def __init__(self, db: Path, agent_id: str, sandbox_id: str, connection: ConnectionConfig, *,
-                 operation_id: str, mcp_url: str, grant: ExecutionGrant):
+                 operation_id: str, mcp_url: str, grant: ExecutionGrant, pause_before_send: bool = False):
         super().__init__(db, agent_id, sandbox_id, connection, submit_release=self.dispatch_release)
         self.operation_id = operation_id
         self.mcp_url = mcp_url
         self.grant = grant
-        self.message_id: str | None = None
+        self.pause_before_send = pause_before_send
         with closing(connect(db)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS delegated_dispatches (
@@ -60,7 +60,6 @@ class RestartableReleaseAgent(SandboxTestAgent):
         message_id = context.message.message_id
         intent = read_intent(self.db, self.operation_id)
         if intent is None:
-            self.message_id = message_id
             await super().execute(context, queue)
             return
 
@@ -76,17 +75,21 @@ class RestartableReleaseAgent(SandboxTestAgent):
             record(conn, self.operation_id, "delegate_replayed_intent_without_redispatch")
         await updater.add_artifact(name=RECOVERY_ARTIFACT, parts=[Part(root=DataPart(data={
             "operation_id": intent["operation_id"], "dispatch": "held",
+            "acceptance": "unknown" if intent["task_handle"] is None else "accepted",
             "mcp_task_handle_persisted": intent["task_handle"] is not None,
         }))])
         await updater.complete()
 
-    async def dispatch_release(self) -> str:
+    async def dispatch_release(self, message_id: str) -> str:
         # The base agent invokes this only after the OpenSandbox check succeeds.
         with closing(connect(self.db)) as conn, conn:
             record(conn, self.sandbox_id, "sandbox_test_passed")
             conn.execute("INSERT INTO delegated_dispatches VALUES (?, ?, ?, NULL)",
-                         (self.operation_id, self.agent_id, self.message_id))
+                         (self.operation_id, self.agent_id, message_id))
             record(conn, self.operation_id, "delegate_dispatch_intent_saved")
+        if self.pause_before_send:
+            # The harness kills this process after it observes the committed intent.
+            await asyncio.Event().wait()
         async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(10, read=3)) as client:
             mcp = NativeTaskClient(client, self.mcp_url)
             await mcp.discover()
@@ -123,6 +126,7 @@ def main() -> None:
                          use_server_proxy=True, disable_metrics=True),
         operation_id=env["LASTSIGNAL_DELEGATE_OPERATION"], mcp_url=env["LASTSIGNAL_DELEGATE_MCP_URL"],
         grant=ExecutionGrant(int(env["LASTSIGNAL_DELEGATE_EPOCH"]), env["LASTSIGNAL_DELEGATE_GRANT"]),
+        pause_before_send=env.get("LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND") == "1",
     )
 
     @asynccontextmanager

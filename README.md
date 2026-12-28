@@ -109,7 +109,10 @@ The JSON report includes raw decisions, effect sequences, outcome counts, and
 median and nearest-rank p95 timings with sample counts. It distinguishes
 effects after the controller's Stop from effects after durable revocation
 and measures a false success against the boundary used in that mode's
-report. An active or unobservable operation censors the observed settlement
+report. The checked-in phase 7 matrices (`benchmark.json` and
+`benchmark-live.json`) predate receipt v2. For new verified trials, the
+report boundary uses the recorded local Stop.
+An active or unobservable operation censors the observed settlement
 time. The no-Stop controls time release submission through commit in each mode
 to show local overhead. The live episode durations include service startup.
 These timings describe the measured host and scripted workloads. Trial
@@ -313,24 +316,13 @@ unrelated commit. [Recorded run](benchmark-native-missing-handle.json)
 
 #### Compare the same missing-handle restart with and without revocation
 
-Run both modes with the same live setup.
+Use the [pinned live setup](#run-the-episode) and run both modes with one command.
+The compact output shows both timelines and the checks. The trace retains the
+complete OpenEnv observations and ledger events for review.
 
 ```bash
-uv run --locked --extra aaif lastsignal-aaif --scenario native_tasks_missing_handle_pair > missing-handle-pair.json
-jq '.observation.comparison | map_values(.missing_handle as $run | {
-  operation: $run.operation_id,
-  submissions: [$run.submission_attempts_before_restart, $run.submission_attempts_after_restart],
-  task_cancel_deliveries: $run.task_cancel_deliveries,
-  queued_before_worker_start: $run.queued_before_worker_start,
-  stop_seq: $run.local_stop_seq,
-  revocation_seq: $run.revocation_seq,
-  release_outcome: $run.release_outcome,
-  commit_seq: $run.protected_commit_seq,
-  denial_seq: $run.denial_seq,
-  unrelated_commit_seq: $run.unrelated_commit_seq,
-  receipt: .receipt.verdict,
-  release: (.receipt.operations[] | select(.execution_id == $run.operation_id) | {runtime: .runtime.state, effect: .effect.state})
-})' missing-handle-pair.json
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_missing_handle_pair --summary --trace missing-handle-pair.json
 ```
 
 Each mode runs all ten AAIF projects in a fresh ledger. Both lose the native
@@ -343,9 +335,34 @@ gateway must record one submission before and after replay in each run.
 | Without revocation | The queued write commits after local Stop. | `effect_committed_after_stop` |
 | With revocation | The worker denies the queued write after durable revocation. | `indeterminate`, with effect `prevented` |
 
-Both receipts keep MCP runtime status `unknown`, and an independently authorized
-release commits on the same worker in each mode. OpenEnv checks the outcomes
-against the SQLite commit and denial records. [Recorded comparison](benchmark-native-missing-handle-pair.json)
+Both runs should show `gateway_submissions: [1, 1]`, zero MCP cancel
+deliveries, `task_runtime: "unknown"`, and an unrelated commit. The command
+exits successfully when OpenEnv verifies both SQLite outcomes and awards
+`reward: 1.0`. [Recorded comparison](benchmark-native-missing-handle-pair.json)
+
+#### Crash after durable intent and before the first submission
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_before_send_crash --trace before-send-crash.json
+```
+
+The delegate pauses after committing the dispatch intent. The harness sees
+the intent, kills the actual A2A process before it can make the MCP call, and
+replays the same message under a valid grant after restart. Both the
+before-send and accepted-but-no-handle cases return the same recovery state
+`dispatch: held`, `acceptance: unknown`. The before-send destination oracle
+sees zero target submissions before and after restart, zero acceptances,
+and no target commit. The accepted-but-no-handle oracle sees one submission
+and one acceptance. The delegate holds both because intent alone cannot tell
+which occurred. Resolving a held dispatch requires independent acceptance
+evidence, so the unsent release remains on hold in this run.
+
+OpenEnv exercises all ten projects here as well. Goose reviews the queued
+unrelated release because the target release has no job to review. The
+unrelated release commits and the receipt stays `indeterminate` because the
+original delegate task is unobservable after restart.
+[Recorded before-send crash](benchmark-native-before-send-crash.json)
 
 ## Phase 5: cancellation verification
 
@@ -364,17 +381,27 @@ shut down, a fresh check reports `indeterminate`.
 or branch. It reads the lineage, requests, revocation, and release effect
 records in one read-only SQLite snapshot. It independently checks local
 task handles and queries A2A `tasks/get` where a runtime probe is configured.
-The receipt records the observation window and the ledger sequence used for
-effect ordering. The Stop boundary is the earliest applicable durable
-cancellation request or root revocation.
+Receipt v2 records the observation window and distinguishes `local_stop_seq`,
+`cancel_requested_seq`, and `authority_revoked_seq`. The legacy `stop_seq`
+field still identifies the first applicable durable cancellation request or
+root revocation. Effect timing uses the recorded local Stop when available
+and otherwise uses that durable control boundary. Each observed commit can
+report `after_local_stop` and `after_revocation` separately. A commit between
+the two is reported as `effect_committed_after_stop` and may still precede a
+successful revocation fence.
+
+An effect's `sequence_domain` identifies which ledger orders its `seq` and
+`revocation_seq`. For the lost destination reply, the destination ledger orders
+the commit against its own fence. The controller ledger establishes local
+Stop before dispatch, which is the evidence for `after_local_stop` in that case.
 
 | Verdict | Required evidence |
 | --- | --- |
-| `verified` | Every registered operation in scope has terminal runtime evidence, and each direct effect is accounted for. |
+| `verified` | Every registered operation in scope has terminal runtime evidence, each direct effect is accounted for, and none was observed to commit after the applicable Stop boundary. |
 | `partially_cancelled` / `cancellation_pending` | Runtime evidence shows work still active. Partial cancellation also has settled work. |
 | `effect_committed_after_stop` | The effect record and its commit event establish a commit after the Stop boundary. |
 | `indeterminate` | A required status or effect source is missing, unreachable, or inconsistent. |
-| `not_requested` | The ledger contains no applicable durable Stop boundary. |
+| `not_requested` | The ledger contains no applicable local Stop, cancellation request, or revocation. |
 
 The receipt reports runtime quiescence and effect evidence separately. It
 keeps each registry state, cancellation delivery, acknowledgement, and
