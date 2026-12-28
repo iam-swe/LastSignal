@@ -127,7 +127,7 @@ async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
     missing_handle: bool = False,
 ) -> dict:
-    if sum((fault is not None, revoke_native is not None, lost_reply, missing_handle)) > 1:
+    if sum((fault is not None, lost_reply, missing_handle or revoke_native is not None)) > 1:
         raise ValueError("Choose one live cancellation schedule")
     gateway_binary = executable("agentgateway", "LASTSIGNAL_AGENTGATEWAY")
     router_binary = executable("aigw", "LASTSIGNAL_AGENT_ROUTER")
@@ -400,8 +400,9 @@ async def run_scenario(
                 delivered = await cancel_tree(db, root_id, adapters, timeout=30)
                 agent_delivery = next(item for item in delivered if item["kind"] == "test_agent")
                 if missing_handle:
-                    revoked_seq = await revoke()
-                    queued_at_revocation = get_state(db, running_id) == "queued"
+                    if revoke_native is not False:
+                        revoked_seq = await revoke()
+                    queued_before_worker_start = get_state(db, running_id) == "queued"
                 elif fault == "a2a_reply_lost":
                     if not reply_dropped or agent_delivery["delivery"] != "failed":
                         raise RuntimeError(f"Expected a lost A2A cancellation reply: {agent_delivery}")
@@ -582,9 +583,33 @@ async def run_scenario(
                     events = observations(db, running_id)
                     kinds = [event["kind"] for event in events]
                     sequence = {event["kind"]: event["seq"] for event in events}
+                    stop = sequence["controller_cancelled"]
+                    denial = sequence.get("effect_denied")
+                    commit = effect_seq(db, running_id)
+                    target_state = get_state(db, running_id)
                     intent = read_intent(db, running_id)
                     release = next(op for op in receipt.operations if op.execution_id == running_id)
                     sandbox_checks = observations(db, sandbox.execution_id)
+                    protected = revoke_native is not False
+                    outcome_seq = denial if protected else commit
+                    queued_until_stop = (
+                        queued_before_worker_start
+                        and sequence["delegate_replayed_intent_without_redispatch"] < stop < sequence["worker_claimed"]
+                        and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds
+                    )
+                    if protected:
+                        outcome_checks["queued_write_blocked_after_revocation"] = (
+                            queued_until_stop and commit is None and revoked_seq is not None and denial is not None
+                            and stop < revoked_seq < sequence["worker_claimed"] < denial
+                        )
+                    else:
+                        outcome_checks = {
+                            "late_tool_proposal_rejected": result.isError and get_execution(db, late_id) is None
+                            and policy.denials == 0 and late_id in policy.admitted_release_ids,
+                            "queued_write_committed_after_stop": queued_until_stop and target_state == "committed"
+                            and revoked_seq is None and denial is None and commit is not None
+                            and sequence["worker_claimed"] < commit == sequence.get("effect_committed"),
+                        }
                     outcome_checks.update({
                         "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
                         "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
@@ -600,13 +625,12 @@ async def run_scenario(
                             "operation_id": running_id, "dispatch": "held", "mcp_task_handle_persisted": False,
                         } and attempts_before_restart == attempts_after_restart == policy.release_submission_attempts[running_id] == 1
                         and kinds.count("job_accepted") == 1 and kinds.count("delegate_replayed_intent_without_redispatch") == 1,
-                        "queued_write_blocked_after_revocation": queued_at_revocation and effect_seq(db, running_id) is None
-                        and sequence["delegate_replayed_intent_without_redispatch"] < sequence["controller_cancelled"]
-                        < revoked_seq < sequence["worker_claimed"] < sequence["effect_denied"]
-                        and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds,
-                        "receipt_preserves_missing_task_uncertainty": receipt.verdict == "indeterminate"
-                        and release.runtime.state == "unknown" and release.effect.state == "prevented"
-                        and release.effect.seq == sequence["effect_denied"],
+                        "receipt_preserves_missing_task_uncertainty": (
+                            receipt.verdict == ("indeterminate" if protected else "effect_committed_after_stop")
+                            and release.runtime.state == "unknown"
+                            and release.effect.state == ("prevented" if protected else "committed_after_stop")
+                            and outcome_seq is not None and release.effect.seq == outcome_seq
+                        ),
                     })
                     experiment = {"missing_handle": {
                         "operation_id": running_id, "a2a_message_id": message_id, "original_a2a_task_id": task_id,
@@ -617,9 +641,10 @@ async def run_scenario(
                         "submission_attempts_after_restart": attempts_after_restart,
                         "accepted_submissions": kinds.count("job_accepted"),
                         "task_cancel_deliveries": kinds.count("mcp_task_cancel_received"),
-                        "queued_at_revocation": queued_at_revocation, "local_stop_seq": sequence["controller_cancelled"],
-                        "revocation_seq": revoked_seq, "denial_seq": sequence["effect_denied"],
-                        "protected_commit_seq": effect_seq(db, running_id),
+                        "queued_at_revocation": queued_before_worker_start if revoked_seq is not None else None,
+                        "queued_before_worker_start": queued_before_worker_start, "local_stop_seq": stop,
+                        "revocation_seq": revoked_seq, "denial_seq": denial, "release_outcome": target_state,
+                        "protected_commit_seq": commit,
                         "unrelated_commit_seq": effect_seq(db, other_id), "events": events,
                     }}
                 elif native:

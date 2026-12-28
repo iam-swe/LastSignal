@@ -311,6 +311,42 @@ is `indeterminate` because runtime evidence remains incomplete. OpenEnv
 requires this combination, along with the restart, submission count and
 unrelated commit. [Recorded run](benchmark-native-missing-handle.json)
 
+#### Compare the same missing-handle restart with and without revocation
+
+Run both modes with the same live setup.
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif --scenario native_tasks_missing_handle_pair > missing-handle-pair.json
+jq '.observation.comparison | map_values(.missing_handle as $run | {
+  operation: $run.operation_id,
+  submissions: [$run.submission_attempts_before_restart, $run.submission_attempts_after_restart],
+  task_cancel_deliveries: $run.task_cancel_deliveries,
+  queued_before_worker_start: $run.queued_before_worker_start,
+  stop_seq: $run.local_stop_seq,
+  revocation_seq: $run.revocation_seq,
+  release_outcome: $run.release_outcome,
+  commit_seq: $run.protected_commit_seq,
+  denial_seq: $run.denial_seq,
+  unrelated_commit_seq: $run.unrelated_commit_seq,
+  receipt: .receipt.verdict,
+  release: (.receipt.operations[] | select(.execution_id == $run.operation_id) | {runtime: .runtime.state, effect: .effect.state})
+})' missing-handle-pair.json
+```
+
+Each mode runs all ten AAIF projects in a fresh ledger. Both lose the native
+MCP creation reply, restart the A2A delegate, replay the original message
+while its grant is valid, and issue Stop with the release still queued. The
+gateway must record one submission before and after replay in each run.
+
+| Mode | Target release | Stop Receipt |
+| --- | --- | --- |
+| Without revocation | The queued write commits after local Stop. | `effect_committed_after_stop` |
+| With revocation | The worker denies the queued write after durable revocation. | `indeterminate`, with effect `prevented` |
+
+Both receipts keep MCP runtime status `unknown`, and an independently authorized
+release commits on the same worker in each mode. OpenEnv checks the outcomes
+against the SQLite commit and denial records. [Recorded comparison](benchmark-native-missing-handle-pair.json)
+
 ## Phase 5: cancellation verification
 
 ```bash

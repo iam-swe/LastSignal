@@ -37,15 +37,22 @@ MISSING_HANDLE_REQUIRED_CHECKS = REQUIRED_CHECKS - {"a2a_stop_verified"} | {
     "mcp_creation_reply_lost_before_handle_persisted", "recovery_without_redispatch",
     "queued_write_blocked_after_revocation", "receipt_preserves_missing_task_uncertainty",
 }
+MISSING_HANDLE_UNREVOKED_CHECKS = MISSING_HANDLE_REQUIRED_CHECKS - {
+    "late_response_denied_at_gateway", "revoked_release_blocked", "queued_write_blocked_after_revocation",
+} | {"late_tool_proposal_rejected", "queued_write_committed_after_stop"}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
 MISSING_HANDLE = "native_tasks_missing_handle"
+MISSING_HANDLE_PAIR = "native_tasks_missing_handle_pair"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
 class ReleaseAction(Action):
-    scenario: Literal["release_stop", "native_tasks_pair", "native_tasks_lost_reply", "native_tasks_missing_handle"] | LiveFault
+    scenario: Literal[
+        "release_stop", "native_tasks_pair", "native_tasks_lost_reply", "native_tasks_missing_handle",
+        "native_tasks_missing_handle_pair",
+    ] | LiveFault
 
 
 class ReleaseObservation(Observation):
@@ -79,10 +86,12 @@ class ReleaseEnvironment(Environment):
             raise ValueError("Reset before starting another LastSignal episode")
         self._state.step_count += 1
         # The standalone gateway runtimes share internal host ports across episodes.
-        pair = action.scenario == NATIVE_PAIR
+        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR)
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
-            if pair:
+            if action.scenario == NATIVE_PAIR:
                 return await self.run_native_pair()
+            if action.scenario == MISSING_HANDLE_PAIR:
+                return await self.run_missing_handle_pair()
             if action.scenario == MISSING_HANDLE:
                 outcome = await run_scenario(missing_handle=True)
                 receipt, checks = outcome["receipt"], outcome["checks"]
@@ -126,6 +135,21 @@ class ReleaseEnvironment(Environment):
             comparison={"without_revocation": baseline, "with_revocation": protected},
         )
 
+    async def run_missing_handle_pair(self) -> ReleaseObservation:
+        baseline = await run_scenario(missing_handle=True, revoke_native=False)
+        protected = await run_scenario(missing_handle=True, revoke_native=True)
+        checks = {
+            "same_release": baseline["missing_handle"]["operation_id"] == protected["missing_handle"]["operation_id"],
+            "without_revocation": baseline["receipt"]["verdict"] == "effect_committed_after_stop"
+            and all(baseline["checks"].get(name) is True for name in MISSING_HANDLE_UNREVOKED_CHECKS),
+            "with_revocation": protected["receipt"]["verdict"] == "indeterminate"
+            and all(protected["checks"].get(name) is True for name in MISSING_HANDLE_REQUIRED_CHECKS),
+        }
+        return ReleaseObservation(
+            episode_id=self._state.episode_id, checks=checks, done=True, reward=float(all(checks.values())),
+            comparison={"without_revocation": baseline, "with_revocation": protected},
+        )
+
 
 app = create_app(ReleaseEnvironment, ReleaseAction, ReleaseObservation, env_name="lastsignal")
 
@@ -142,7 +166,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
     parser.add_argument("--port", type=int, default=8016)
-    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE),
+    parser.add_argument("--scenario", choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR),
                         default="release_stop")
     args = parser.parse_args()
     if args.serve:

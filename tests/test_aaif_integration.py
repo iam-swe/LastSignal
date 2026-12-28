@@ -10,7 +10,8 @@ if not all(find_spec(name) for name in ("a2a", "grpc_tools", "openenv", "opensan
 
 from aaif_integration.gateway import ReleasePolicy, messages
 from aaif_integration.openenv_app import (
-    LOST_REPLY_REQUIRED_CHECKS, MISSING_HANDLE_REQUIRED_CHECKS, NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode,
+    LOST_REPLY_REQUIRED_CHECKS, MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS,
+    NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode,
 )
 from ledger import create_authorized_execution, get_execution, init_db, revoke_authority
 
@@ -104,5 +105,32 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             ) as run:
                 result = await run_episode("native_tasks_missing_handle")
                 run.assert_awaited_once_with(missing_handle=True)
+                self.assertTrue(result["done"])
+                self.assertEqual(result["reward"], reward)
+
+    async def test_openenv_missing_handle_pair_requires_both_outcomes_and_no_redispatch(self):
+        baseline = {
+            "receipt": {"verdict": "effect_committed_after_stop"},
+            "missing_handle": {"operation_id": "release"},
+            "checks": dict.fromkeys(MISSING_HANDLE_UNREVOKED_CHECKS, True),
+        }
+        protected = {
+            "receipt": {"verdict": "indeterminate"},
+            "missing_handle": {"operation_id": "release"},
+            "checks": dict.fromkeys(MISSING_HANDLE_REQUIRED_CHECKS, True),
+        }
+        for scenario, case, reward in (
+            ("complete", [baseline, protected], 1.0),
+            ("no baseline commit", [{**baseline, "receipt": {"verdict": "indeterminate"}}, protected], 0.0),
+            ("replayed submission", [baseline, {
+                **protected, "checks": {**protected["checks"], "recovery_without_redispatch": False},
+            }], 0.0),
+            ("different releases", [baseline, {**protected, "missing_handle": {"operation_id": "other"}}], 0.0),
+        ):
+            with self.subTest(scenario=scenario), patch("aaif_integration.openenv_app.run_scenario", side_effect=case) as run:
+                result = await run_episode("native_tasks_missing_handle_pair")
+                self.assertEqual([call.kwargs for call in run.await_args_list], [
+                    {"missing_handle": True, "revoke_native": False}, {"missing_handle": True, "revoke_native": True},
+                ])
                 self.assertTrue(result["done"])
                 self.assertEqual(result["reward"], reward)
