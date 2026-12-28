@@ -3,7 +3,7 @@
   - path: {exact: /tasks-$route_token}
   policies:
     mcpGuardrails: *release_guardrails
-$task_status_policy
+$task_authorization
   backends:
   - mcp:
       targets:

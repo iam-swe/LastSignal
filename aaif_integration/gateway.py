@@ -37,7 +37,7 @@ class ReleasePolicy(services.ExtMcpServicer):
                     self.db, args["parent_execution_id"], ExecutionGrant(args["grant_epoch"], args["grant_token"])
                 )
                 self.admitted_release_ids.add(args["execution_id"])
-            elif tool not in ("get_release_status", "cancel_release", "revoke_execution", "review_release"):
+            elif tool not in ("get_release_status", "cancel_release", "revoke_execution", "review_release", "lookup_release_task"):
                 raise AuthorityDenied("Unknown LastSignal tool")
         except (ValueError, sqlite3.Error):
             self.denials += 1

@@ -40,6 +40,14 @@ class Revocation:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowStop:
+    root_id: str
+    request_seq: int
+    revoked_seq: int
+    native_settled_seq: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class OperationSnapshot:
     execution: Execution
     request_seq: int | None
@@ -115,6 +123,12 @@ CREATE TABLE IF NOT EXISTS execution_authorities (
     control_digest BLOB NOT NULL,
     expires_at REAL NOT NULL,
     revoked_seq INTEGER REFERENCES events(seq)
+);
+CREATE TABLE IF NOT EXISTS workflow_stops (
+    root_id TEXT PRIMARY KEY NOT NULL REFERENCES execution_authorities(root_id),
+    request_seq INTEGER NOT NULL REFERENCES events(seq),
+    revoked_seq INTEGER NOT NULL REFERENCES events(seq),
+    native_settled_seq INTEGER REFERENCES events(seq)
 );
 CREATE TABLE IF NOT EXISTS release_grants (
     execution_id TEXT PRIMARY KEY NOT NULL REFERENCES executions(execution_id),
@@ -289,23 +303,85 @@ def revoke_authority(db: str | Path, root_id: str, *, control_token: str) -> Rev
     """Retire the root grant and return the durable revocation event."""
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        authority = conn.execute(
-            "SELECT epoch, control_digest, revoked_seq FROM execution_authorities WHERE root_id = ?",
-            (root_id,),
-        ).fetchone()
-        if authority is None:
-            raise AuthorityDenied("Valid control authority required for a protected root")
-        _check_control(authority["control_digest"], control_token)
-        if authority["revoked_seq"] is not None:
-            return Revocation(authority["epoch"], authority["revoked_seq"])
+        return _revoke_root(conn, root_id, _controlled_root(conn, root_id, control_token))
 
-        epoch = authority["epoch"] + 1
-        seq = record(conn, root_id, "authority_revoked")
-        conn.execute(
-            "UPDATE execution_authorities SET epoch = ?, revoked_seq = ? WHERE root_id = ?",
-            (epoch, seq, root_id),
-        )
-        return Revocation(epoch, seq)
+
+def _controlled_root(conn: sqlite3.Connection, root_id: str, control_token: str) -> sqlite3.Row:
+    authority = conn.execute(
+        "SELECT epoch, control_digest, revoked_seq FROM execution_authorities WHERE root_id = ?", (root_id,),
+    ).fetchone()
+    if authority is None:
+        raise AuthorityDenied("Valid control authority required for a protected root")
+    _check_control(authority["control_digest"], control_token, required=True)
+    return authority
+
+
+def _revoke_root(conn: sqlite3.Connection, root_id: str, authority: sqlite3.Row) -> Revocation:
+    if authority["revoked_seq"] is not None:
+        return Revocation(authority["epoch"], authority["revoked_seq"])
+    epoch = authority["epoch"] + 1
+    seq = record(conn, root_id, "authority_revoked")
+    conn.execute("UPDATE execution_authorities SET epoch = ?, revoked_seq = ? WHERE root_id = ?", (epoch, seq, root_id))
+    return Revocation(epoch, seq)
+
+
+def _read_workflow_stop(conn: sqlite3.Connection, root_id: str) -> WorkflowStop | None:
+    stop = conn.execute("SELECT * FROM workflow_stops WHERE root_id = ?", (root_id,)).fetchone()
+    return WorkflowStop(**stop) if stop is not None else None
+
+
+def accept_workflow_stop(db: str | Path, root_id: str, *, control_token: str) -> WorkflowStop:
+    """Atomically accept one root Stop and fence effects in this ledger."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        authority = _controlled_root(conn, root_id, control_token)
+        stop = _read_workflow_stop(conn, root_id)
+        if stop is not None:
+            return stop
+        _request_scope_cancellation(conn, root_id)
+        request_seq = conn.execute("SELECT request_seq FROM cancellation_requests WHERE execution_id = ?", (root_id,)).fetchone()[0]
+        revocation = _revoke_root(conn, root_id, authority)
+        conn.execute("INSERT INTO workflow_stops VALUES (?, ?, ?, NULL)", (root_id, request_seq, revocation.seq))
+        return WorkflowStop(root_id, request_seq, revocation.seq, None)
+
+
+def read_workflow_stop(db: str | Path, root_id: str, *, control_token: str) -> WorkflowStop | None:
+    with closing(connect(db)) as conn:
+        _controlled_root(conn, root_id, control_token)
+        return _read_workflow_stop(conn, root_id)
+
+
+def read_workflow_native_releases(db: str | Path, stop: WorkflowStop, *, control_token: str) -> list[str]:
+    with closing(connect(db)) as conn:
+        _controlled_root(conn, stop.root_id, control_token)
+        rows = conn.execute(
+            """SELECT execution_id FROM native_release_tasks JOIN executions USING (execution_id)
+               WHERE root_id = ? ORDER BY execution_id""", (stop.root_id,),
+        ).fetchall()
+        return [row["execution_id"] for row in rows]
+
+
+def record_workflow_native_settlement(db: str | Path, stop: WorkflowStop, *, control_token: str) -> WorkflowStop:
+    """Close native delivery after the controller observes its terminal statuses."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _controlled_root(conn, stop.root_id, control_token)
+        current = _read_workflow_stop(conn, stop.root_id)
+        if current is None or current.request_seq != stop.request_seq:
+            raise ValueError("Unknown accepted workflow Stop")
+        if current.native_settled_seq is not None:
+            return current
+        active = conn.execute(
+            """SELECT 1 FROM native_release_tasks JOIN jobs USING (execution_id)
+               JOIN executions USING (execution_id)
+               WHERE root_id = ? AND jobs.state NOT IN ('cancelled', 'committed', 'authority_denied', 'destination_reply_lost')
+               LIMIT 1""", (stop.root_id,),
+        ).fetchone()
+        if active is not None:
+            raise ValueError("Workflow has unsettled native releases")
+        seq = record(conn, stop.root_id, "workflow_stop_native_settled")
+        conn.execute("UPDATE workflow_stops SET native_settled_seq = ? WHERE root_id = ?", (seq, stop.root_id))
+        return WorkflowStop(current.root_id, current.request_seq, current.revoked_seq, seq)
 
 
 def get_execution(db: str | Path, execution_id: str) -> Execution | None:
@@ -411,14 +487,18 @@ def request_cancellation(db: str | Path, execution_id: str) -> list[Execution]:
     """Persist subtree cancellation and return executions still eligible for delivery."""
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        subtree = _subtree(conn, execution_id)
-        if not subtree:
-            raise ValueError(f"Unknown execution: {execution_id}")
-        _request_cancellation(conn, execution_id)
-        active = [entry for entry in subtree if entry.state in ACTIVE_STATES]
-        for entry in active:
-            _request_cancellation(conn, entry.execution_id)
-        return active
+        return _request_scope_cancellation(conn, execution_id)
+
+
+def _request_scope_cancellation(conn: sqlite3.Connection, execution_id: str) -> list[Execution]:
+    subtree = _subtree(conn, execution_id)
+    if not subtree:
+        raise ValueError(f"Unknown execution: {execution_id}")
+    _request_cancellation(conn, execution_id)
+    active = [entry for entry in subtree if entry.state in ACTIVE_STATES]
+    for entry in active:
+        _request_cancellation(conn, entry.execution_id)
+    return active
 
 
 def _request_cancellation(conn: sqlite3.Connection, execution_id: str) -> None:
@@ -542,8 +622,29 @@ def read_native_release_task(
         return {key: task[key] for key in ("execution_id", "state", "created_at", "updated_at", "commit_seq")}
 
 
-def request_native_release_cancel(db: str | Path, task_id: str, *, control_token: str | None) -> None:
-    """Accept an MCP task stop request under the delayed-delivery schedule."""
+def lookup_native_release_handle(db: str | Path, execution_id: str, *, control_token: str | None) -> str | None:
+    """Read one accepted operation's handle with its root control credential."""
+    with closing(connect(db)) as conn:
+        task = conn.execute(
+            """
+            SELECT COALESCE(native_task_handles.task_id, native_release_tasks.execution_id) AS task_id,
+                   execution_authorities.control_digest
+            FROM native_release_tasks JOIN executions USING (execution_id)
+            JOIN execution_authorities USING (root_id) LEFT JOIN native_task_handles USING (execution_id)
+            WHERE native_release_tasks.execution_id = ?
+            """,
+            (execution_id,),
+        ).fetchone()
+        if task is None:
+            return None
+        _check_control(task["control_digest"], control_token, required=True)
+        return task["task_id"]
+
+
+def request_native_release_cancel(
+    db: str | Path, task_id: str, *, control_token: str | None, deliver_to_worker: bool = False,
+) -> None:
+    """Accept an MCP cancellation request and optionally deliver it to the worker."""
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         task = conn.execute(
@@ -557,13 +658,29 @@ def request_native_release_cancel(db: str | Path, task_id: str, *, control_token
             raise ValueError("Unknown native release task")
         execution_id = task["execution_id"]
         job = _release_for_control(conn, execution_id, control_token, True)
-        if task["cancel_received_seq"] is None and job["state"] in ACTIVE_STATES:
+        if job["state"] not in ACTIVE_STATES:
+            return
+        if task["cancel_received_seq"] is None:
             _request_cancellation(conn, execution_id)
             seq = record(conn, execution_id, "mcp_task_cancel_received")
-            # The schedule withholds delivery to the worker until its pending write settles.
             conn.execute(
                 "UPDATE native_release_tasks SET cancel_received_seq = ? WHERE execution_id = ?", (seq, execution_id),
             )
+        if deliver_to_worker:
+            _deliver_release_cancellation(conn, execution_id, job)
+
+
+def _deliver_release_cancellation(conn: sqlite3.Connection, execution_id: str, job: sqlite3.Row) -> str:
+    _request_cancellation(conn, execution_id)
+    if job["release_delivery_seq"] is None:
+        seq = record(conn, execution_id, "release_cancel_delivered")
+        conn.execute(
+            "UPDATE cancellation_requests SET release_delivery_seq = ? WHERE execution_id = ?", (seq, execution_id),
+        )
+    if job["state"] == "queued":
+        _acknowledge_release_cancellation(conn, execution_id)
+        return "cancelled"
+    return "cancel_requested"
 
 
 def cancel_release_job(
@@ -579,17 +696,7 @@ def cancel_release_job(
         if job["state"] not in ACTIVE_STATES:
             return job["state"]
 
-        _request_cancellation(conn, execution_id)
-        if job["release_delivery_seq"] is None:
-            seq = record(conn, execution_id, "release_cancel_delivered")
-            conn.execute(
-                "UPDATE cancellation_requests SET release_delivery_seq = ? WHERE execution_id = ?",
-                (seq, execution_id),
-            )
-        if job["state"] == "queued":
-            _acknowledge_release_cancellation(conn, execution_id)
-            return "cancelled"
-        return "cancel_requested"
+        return _deliver_release_cancellation(conn, execution_id, job)
 
 
 def claim_job(db: str | Path) -> str | None:

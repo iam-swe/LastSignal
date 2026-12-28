@@ -364,6 +364,84 @@ unrelated release commits and the receipt stays `indeterminate` because the
 original delegate task is unobservable after restart.
 [Recorded before-send crash](benchmark-native-before-send-crash.json)
 
+#### Stop the running release after recovering the lost handle
+
+Use the same [pinned live setup](#run-the-episode). Both runs exercise all ten
+AAIF projects. They lose the creation reply, restart the A2A delegate, hold
+the replay at one submission, and let the original job reach its closed
+write gate before Stop.
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_recover_and_stop --trace recovered-stop.json
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_recover_stop_lookup_denied --trace lookup-denied.json
+```
+
+The controller first persists cancellation intent and revokes the root grant.
+It uses the already known operation ID and the root control credential to
+call `lookup_release_task` through agentgateway. This read-only LastSignal
+tool returns the owner-recorded handle for a single accepted operation. The
+mapping is saved atomically with acceptance. The execution grant, a different
+root's control credential, and the Goose review route provide no access to
+this lookup. The controller then sends native `tasks/cancel`, waits for the
+worker to settle, and reads fresh `tasks/get` evidence.
+
+| Lookup path | Worker and effect evidence | Stop Receipt |
+| --- | --- | --- |
+| Allowed | The running worker acknowledges cancellation with the gate still closed. Fresh MCP status is `cancelled` and the effect ledger has no write. | `verified` |
+| Denied by agentgateway | No native cancel is delivered. After a bounded wait, the harness releases the gate and the worker denies the write under the retired grant. | `indeterminate`, with runtime `unknown` and effect `prevented` |
+
+The unrelated release commits on the same worker in both runs. The original
+A2A task lookup remains unavailable after restart. Its dedicated executor's
+observed process exit covers that local runtime, and an independent
+OpenSandbox status check covers its sandbox. Goose retains its read-only
+review role. The full traces keep the protocol reply, worker checkpoint,
+fresh task status, and effect evidence separate.
+[Recovered stop](benchmark-native-recovered-stop.json) ·
+[Denied lookup](benchmark-native-recovered-stop-lookup-denied.json)
+
+The [MCP Tasks extension](https://github.com/modelcontextprotocol/ext-tasks/blob/main/specification/2026-07-28/tasks.md#task-cancellation)
+requires a handle for native cancellation and treats its acknowledgement as
+cooperative. The lookup is an application tool, scoped to the serving route.
+For an external operation, stopping work requires a reachable owner that
+supports cancellation and exposes terminal evidence. Fencing protects only
+effects whose destinations honor the revocation. An earlier commit remains
+in the receipt and can be reconciled through the lost-reply path.
+
+#### Resume the same Stop after the controller crashes
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_stop_controller_crash --trace controller-crash.json
+```
+
+This run keeps all ten AAIF projects and starts with the same lost creation
+reply and A2A delegate restart. The original native release is running at its
+closed write gate when a dedicated Stop controller accepts the request. In
+one SQLite transaction it records cancellation intent and retires the root
+grant. The ledger sequence of the root request identifies the Stop across
+processes. The harness then kills the controller before any native cancel
+reaches the release and starts a replacement automatically.
+
+The replacement opens the same ledger with the root control credential.
+It loads the accepted Stop, finds the native release in that root's scope,
+recovers its opaque handle through agentgateway, and uses native cancellation
+and fresh task status to settle it. The closed test gate and the effect ledger
+confirm that the target never wrote. The gateway submission count stays
+`1 → 1`, exactly one native cancel is received, and the unrelated release
+commits. OpenEnv requires a `verified` receipt and the same request and
+revocation sequences on both sides of the crash.
+[Recorded controller crash](benchmark-native-stop-controller-crash.json)
+
+If lookup or terminal status fails during recovery, the durable Stop stays
+pending and the revoked grant still protects the SQLite write. A replacement
+can reconcile the same Stop on startup. If the first cancel took effect and
+its reply was lost, a terminal status lets the replacement settle without
+resending cancellation. The controller's native-settlement record and the
+full workflow Stop Receipt have distinct scopes. The receipt also checks the
+A2A executor, sandbox, model work, and effects.
+
 ## Phase 5: cancellation verification
 
 ```bash

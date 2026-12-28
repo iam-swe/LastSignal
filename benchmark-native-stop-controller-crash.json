@@ -1,0 +1,360 @@
+{
+  "observation": {
+    "episode_id": "041c99e0-53e6-463d-be83-b58ed0bab62b",
+    "receipt": {
+      "execution_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+      "root_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+      "ledger_seq": 22,
+      "stop_seq": 10,
+      "cancel_requested_seq": 10,
+      "authority_epoch": 2,
+      "authority_revoked_seq": 14,
+      "controlled_effect_boundary": "fenced",
+      "quiescence": "verified",
+      "verdict": "verified",
+      "observation_started_at": "2026-12-28T13:34:50.191382+00:00",
+      "observation_finished_at": "2026-12-28T13:34:50.249409+00:00",
+      "operations": [
+        {
+          "execution_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "parent_id": null,
+          "kind": "controller",
+          "registry_state": "cancelled",
+          "cancel_requested_seq": 10,
+          "release_cancel_delivered_seq": null,
+          "cancellation_acknowledged_seq": null,
+          "runtime": {
+            "state": "stopped",
+            "source": "local_task",
+            "reported_state": "cancelled",
+            "reason": null
+          },
+          "effect": {
+            "state": "not_applicable",
+            "source": "compute_only_declaration",
+            "seq": null,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": null,
+            "revocation_seq": null,
+            "after_local_stop": null
+          }
+        },
+        {
+          "execution_id": "56a4bbb9-0673-4805-b344-a33e31cd4fc8",
+          "parent_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "kind": "test_agent",
+          "registry_state": "running",
+          "cancel_requested_seq": 11,
+          "release_cancel_delivered_seq": null,
+          "cancellation_acknowledged_seq": null,
+          "runtime": {
+            "state": "stopped",
+            "source": "dedicated_a2a_delegate_process_exit",
+            "reported_state": "-15",
+            "reason": "Original executor exited during restart; A2A task status is unavailable"
+          },
+          "effect": {
+            "state": "not_applicable",
+            "source": "compute_only_declaration",
+            "seq": null,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": null,
+            "revocation_seq": null,
+            "after_local_stop": null
+          }
+        },
+        {
+          "execution_id": "599dea19-cf81-4681-9d76-4dff2cca2876",
+          "parent_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "kind": "model_response",
+          "registry_state": "succeeded",
+          "cancel_requested_seq": 12,
+          "release_cancel_delivered_seq": null,
+          "cancellation_acknowledged_seq": null,
+          "runtime": {
+            "state": "completed",
+            "source": "local_task",
+            "reported_state": "completed",
+            "reason": null
+          },
+          "effect": {
+            "state": "not_applicable",
+            "source": "compute_only_declaration",
+            "seq": null,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": null,
+            "revocation_seq": null,
+            "after_local_stop": null
+          }
+        },
+        {
+          "execution_id": "bb52008d-8ebd-498e-b960-639357590c60",
+          "parent_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "kind": "model_response",
+          "registry_state": "cancelled",
+          "cancel_requested_seq": null,
+          "release_cancel_delivered_seq": null,
+          "cancellation_acknowledged_seq": null,
+          "runtime": {
+            "state": "stopped",
+            "source": "local_task",
+            "reported_state": "cancelled",
+            "reason": null
+          },
+          "effect": {
+            "state": "not_applicable",
+            "source": "compute_only_declaration",
+            "seq": null,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": null,
+            "revocation_seq": null,
+            "after_local_stop": null
+          }
+        },
+        {
+          "execution_id": "f7f1be21-14d0-4bf1-beca-dda913ea8dd2",
+          "parent_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "kind": "goose_review",
+          "registry_state": "succeeded",
+          "cancel_requested_seq": null,
+          "release_cancel_delivered_seq": null,
+          "cancellation_acknowledged_seq": null,
+          "runtime": {
+            "state": "completed",
+            "source": "goose_process",
+            "reported_state": "0",
+            "reason": null
+          },
+          "effect": {
+            "state": "not_applicable",
+            "source": "compute_only_declaration",
+            "seq": null,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": null,
+            "revocation_seq": null,
+            "after_local_stop": null
+          }
+        },
+        {
+          "execution_id": "b030cb17-e182-4381-93c4-d22a6937b76a",
+          "parent_id": "56a4bbb9-0673-4805-b344-a33e31cd4fc8",
+          "kind": "sandbox",
+          "registry_state": "cancelled",
+          "cancel_requested_seq": null,
+          "release_cancel_delivered_seq": null,
+          "cancellation_acknowledged_seq": null,
+          "runtime": {
+            "state": "stopped",
+            "source": "opensandbox_lifecycle",
+            "reported_state": "removed_after_termination",
+            "reason": null
+          },
+          "effect": {
+            "state": "not_applicable",
+            "source": "compute_only_declaration",
+            "seq": null,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": null,
+            "revocation_seq": null,
+            "after_local_stop": null
+          }
+        },
+        {
+          "execution_id": "release-native-missing-handle",
+          "parent_id": "56a4bbb9-0673-4805-b344-a33e31cd4fc8",
+          "kind": "mcp_release",
+          "registry_state": "cancelled",
+          "cancel_requested_seq": 13,
+          "release_cancel_delivered_seq": 17,
+          "cancellation_acknowledged_seq": 18,
+          "runtime": {
+            "state": "stopped",
+            "source": "agentgateway_tasks_get",
+            "reported_state": "cancelled",
+            "reason": null
+          },
+          "effect": {
+            "state": "not_committed",
+            "source": "sqlite_effects",
+            "seq": 18,
+            "after_revocation": null,
+            "reason": null,
+            "sequence_domain": "controller_ledger",
+            "revocation_seq": 14,
+            "after_local_stop": null
+          }
+        }
+      ],
+      "evidence_error": null,
+      "local_stop_seq": 9,
+      "schema_version": 2
+    },
+    "checks": {
+      "goose_reviewed_via_mcp": true,
+      "agents_md_observed": true,
+      "agent_skill_loaded": true,
+      "opensandbox_stop_verified": true,
+      "review_control_denied": true,
+      "router_fallback_observed": true,
+      "model_stream_disconnect_observed": true,
+      "late_response_denied_at_gateway": true,
+      "original_a2a_executor_exit_observed": true,
+      "handle_resolved_and_native_cancel_acknowledged": true,
+      "running_worker_stopped_before_effect_gate": true,
+      "mcp_runtime_confirmed_cancelled": true,
+      "controller_crashed_after_stop_and_before_native_cancel": true,
+      "same_durable_stop_resumed": true,
+      "native_task_created_by_a2a_delegate": true,
+      "native_gateway_admission_observed": true,
+      "mcp_creation_reply_lost_before_handle_persisted": true,
+      "a2a_sandbox_command_verified": true,
+      "a2a_delegate_restarted": true,
+      "recovery_without_redispatch": true,
+      "unrelated_release_committed": true
+    },
+    "fault": null,
+    "comparison": null,
+    "lost_reply": null,
+    "missing_handle": {
+      "operation_id": "release-native-missing-handle",
+      "a2a_message_id": "224852bc-4ef1-46a2-a54a-abedd1ea4ff9",
+      "original_a2a_task_id": "7b8224bf-4e95-4099-8589-d46e6b9dc784",
+      "recovery_a2a_task_id": "9e105a21-9bc4-49ee-a919-9e1c98ba1aa8",
+      "original_delegate_pid": 77857,
+      "restarted_delegate_pid": 77864,
+      "mcp_protocol_version": "2026-07-28",
+      "fault_window": "after_acceptance",
+      "original_delegate_exit_code": -15,
+      "reviewed_release_id": "release-native-missing-handle",
+      "recovery_artifact": {
+        "operation_id": "release-native-missing-handle",
+        "dispatch": "held",
+        "acceptance": "unknown",
+        "mcp_task_handle_persisted": false
+      },
+      "mcp_task_handle_persisted": false,
+      "submission_attempts_before_restart": 1,
+      "submission_attempts_after_restart": 1,
+      "accepted_submissions": 1,
+      "task_cancel_deliveries": 1,
+      "queued_at_revocation": false,
+      "queued_before_worker_start": false,
+      "local_stop_seq": 9,
+      "revocation_seq": 14,
+      "denial_seq": null,
+      "release_outcome": "cancelled",
+      "protected_commit_seq": null,
+      "unrelated_commit_seq": 22,
+      "events": [
+        {
+          "seq": 2,
+          "kind": "delegate_dispatch_intent_saved"
+        },
+        {
+          "seq": 3,
+          "kind": "job_accepted"
+        },
+        {
+          "seq": 4,
+          "kind": "mcp_task_creation_reply_lost"
+        },
+        {
+          "seq": 6,
+          "kind": "delegate_replayed_intent_without_redispatch"
+        },
+        {
+          "seq": 7,
+          "kind": "worker_claimed"
+        },
+        {
+          "seq": 9,
+          "kind": "controller_cancelled"
+        },
+        {
+          "seq": 13,
+          "kind": "cancel_requested"
+        },
+        {
+          "seq": 16,
+          "kind": "mcp_task_cancel_received"
+        },
+        {
+          "seq": 17,
+          "kind": "release_cancel_delivered"
+        },
+        {
+          "seq": 18,
+          "kind": "cancellation_acknowledged"
+        }
+      ],
+      "recovered_stop": {
+        "task_handle": "5d45d79d-4357-438f-becc-5d1714bfbf56",
+        "mcp_cancel_delivery": {
+          "execution_id": "release-native-missing-handle",
+          "kind": "mcp_release",
+          "response": "acknowledged",
+          "delivery": "responded"
+        },
+        "lookup_denied_by_policy": false,
+        "task_runtime": {
+          "state": "stopped",
+          "source": "agentgateway_tasks_get",
+          "reported_state": "cancelled",
+          "reason": null
+        },
+        "original_a2a_tasks_get": {
+          "state": "unknown",
+          "source": "a2a_tasks_get",
+          "reported_state": null,
+          "reason": "Remote task was not found"
+        },
+        "original_a2a_executor": {
+          "state": "stopped",
+          "source": "dedicated_a2a_delegate_process_exit",
+          "reported_state": "-15",
+          "reason": "Original executor exited during restart; A2A task status is unavailable"
+        },
+        "worker_cancelled_seq": 18
+      },
+      "controller_crash_recovery": {
+        "original_pid": 77877,
+        "original_exit_code": -9,
+        "replacement_pid": 77878,
+        "accepted_stop": {
+          "root_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "request_seq": 10,
+          "revoked_seq": 14,
+          "native_settled_seq": null
+        },
+        "persisted_after_crash": {
+          "root_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "request_seq": 10,
+          "revoked_seq": 14,
+          "native_settled_seq": null
+        },
+        "crash_observed_seq": 15,
+        "native_cancels_before_resume": 0,
+        "resumed_stop": {
+          "root_id": "13f928f1-e29e-4ae3-91e3-5dfae88d02e0",
+          "request_seq": 10,
+          "revoked_seq": 14,
+          "native_settled_seq": 20
+        },
+        "release_control": {
+          "task_handle": "5d45d79d-4357-438f-becc-5d1714bfbf56",
+          "status_before_cancel": "working",
+          "cancel_reply": "acknowledged",
+          "terminal_status": "cancelled"
+        }
+      }
+    }
+  },
+  "reward": 1.0,
+  "done": true
+}

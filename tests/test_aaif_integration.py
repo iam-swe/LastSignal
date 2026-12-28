@@ -17,8 +17,9 @@ from opensandbox.config import ConnectionConfig
 
 from aaif_integration.gateway import ReleasePolicy, messages
 from aaif_integration.openenv_app import (
-    BEFORE_SEND_REQUIRED_CHECKS, LOST_REPLY_REQUIRED_CHECKS, MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS,
-    NATIVE_REQUIRED_CHECKS, REQUIRED_CHECKS, run_episode,
+    BEFORE_SEND_REQUIRED_CHECKS, CONTROLLER_CRASH_REQUIRED_CHECKS, LOOKUP_DENIED_REQUIRED_CHECKS, LOST_REPLY_REQUIRED_CHECKS,
+    MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS, NATIVE_REQUIRED_CHECKS, RECOVERED_STOP_REQUIRED_CHECKS,
+    REQUIRED_CHECKS, run_episode,
 )
 from aaif_integration.restart_delegate import RestartableReleaseAgent, read_intent
 from ledger import create_authorized_execution, create_execution, get_execution, init_db, revoke_authority
@@ -203,3 +204,41 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
                     run.assert_awaited_once_with(before_send=True)
                 self.assertTrue(result["done"])
                 self.assertEqual(result["reward"], 1.0 if failed_check is None else 0.0)
+
+    async def test_recovered_stop_requires_runtime_confirmation_beyond_mcp_acknowledgement(self):
+        checks = dict.fromkeys(RECOVERED_STOP_REQUIRED_CHECKS, True)
+        for verdict, stopped, reward in (("verified", True, 1.0), ("verified", False, 0.0), ("indeterminate", True, 0.0)):
+            with self.subTest(verdict=verdict, stopped=stopped), patch(
+                "aaif_integration.openenv_app.run_scenario", return_value={
+                    "receipt": {"verdict": verdict}, "missing_handle": {},
+                    "checks": {**checks, "mcp_runtime_confirmed_cancelled": stopped},
+                },
+            ) as run:
+                result = await run_episode("native_tasks_recover_and_stop")
+                run.assert_awaited_once_with(recover_handle=True)
+                self.assertTrue(result["done"])
+                self.assertEqual(result["reward"], reward)
+
+    async def test_denied_lookup_requires_a_proven_write_denial_and_unknown_runtime(self):
+        checks = dict.fromkeys(LOOKUP_DENIED_REQUIRED_CHECKS, True)
+        for verdict, denied, reward in (("indeterminate", True, 1.0), ("indeterminate", False, 0.0), ("verified", True, 0.0)):
+            with self.subTest(verdict=verdict, denied=denied), patch(
+                "aaif_integration.openenv_app.run_scenario", return_value={
+                    "receipt": {"verdict": verdict}, "missing_handle": {},
+                    "checks": {**checks, "running_write_denied_after_failed_lookup": denied},
+                },
+            ) as run:
+                result = await run_episode("native_tasks_recover_stop_lookup_denied")
+                run.assert_awaited_once_with(recover_handle=True, lookup_denied=True)
+                self.assertTrue(result["done"])
+                self.assertEqual(result["reward"], reward)
+
+    async def test_controller_crash_requires_resuming_the_same_stop_and_no_redispatch(self):
+        for missing in (None, "same_durable_stop_resumed", "recovery_without_redispatch", "unrelated_release_committed"):
+            with self.subTest(missing=missing), patch("aaif_integration.openenv_app.run_scenario", return_value={
+                "receipt": {"verdict": "verified"}, "missing_handle": {},
+                "checks": {name: name != missing for name in CONTROLLER_CRASH_REQUIRED_CHECKS},
+            }) as run:
+                result = await run_episode("native_tasks_stop_controller_crash")
+                run.assert_awaited_once_with(controller_crash=True)
+                self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)

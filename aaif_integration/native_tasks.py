@@ -14,7 +14,8 @@ from starlette.routing import Route
 
 from aaif_integration.destination import LostReply
 from ledger import (
-    AuthorityDenied, ExecutionGrant, create_job, read_native_release_task, request_native_release_cancel,
+    AuthorityDenied, ExecutionGrant, create_job, lookup_native_release_handle, read_native_release_task,
+    request_native_release_cancel,
 )
 
 
@@ -23,6 +24,7 @@ EXTENSION = "io.modelcontextprotocol/tasks"
 VERSION = "io.modelcontextprotocol/protocolVersion"
 CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 TOOL_NAME = "start_release"
+LOOKUP_TOOL = "lookup_release_task"
 TOOL_PROPERTIES = {
     "execution_id": {"type": "string"},
     "parent_execution_id": {"type": "string"},
@@ -85,7 +87,23 @@ def _start_task(db: Path, params: dict, *, opaque_task_for: str | None) -> dict:
     }, created=True)
 
 
-def _dispatch(db: Path, method: str, params: dict, control_token: str | None, *, opaque_task_for: str | None) -> dict:
+def _lookup_task(db: Path, args: dict | None, control_token: str | None) -> dict:
+    execution_id = args.get("execution_id") if isinstance(args, dict) else None
+    if not isinstance(execution_id, str) or not execution_id:
+        raise TaskProtocolError(-32602, "Expected a release ID")
+    try:
+        task_id = lookup_native_release_handle(db, execution_id, control_token=control_token)
+    except AuthorityDenied:
+        task_id = None
+    if task_id is None:
+        raise TaskProtocolError(-32602, "Release task unavailable")
+    return {"content": [], "structuredContent": {"execution_id": execution_id, "task_id": task_id}}
+
+
+def _dispatch(
+    db: Path, method: str, params: dict, control_token: str | None, *, opaque_task_for: str | None,
+    deliver_cancel_to_worker: bool,
+) -> dict:
     meta = params.get("_meta")
     if not isinstance(meta, dict) or meta.get(VERSION) != PROTOCOL:
         raise TaskProtocolError(-32022, "Unsupported MCP protocol version", data={"supported": [PROTOCOL]})
@@ -101,7 +119,13 @@ def _dispatch(db: Path, method: str, params: dict, control_token: str | None, *,
         return {"tools": [{
             "name": TOOL_NAME, "description": "Start the synthetic release as an MCP task.",
             "inputSchema": {"type": "object", "properties": TOOL_PROPERTIES, "required": list(TOOL_PROPERTIES)},
+        }, {
+            "name": LOOKUP_TOOL, "description": "Read a release's MCP task handle with the root control credential.",
+            "inputSchema": {"type": "object", "properties": {"execution_id": {"type": "string"}},
+                            "required": ["execution_id"]},
         }], "ttlMs": 0, "cacheScope": "private"}
+    if method == "tools/call" and params.get("name") == LOOKUP_TOOL:
+        return _lookup_task(db, params.get("arguments"), control_token)
     if method not in {"tools/call", "tasks/get", "tasks/cancel", "tasks/update"}:
         raise TaskProtocolError(-32601, "Method not found")
     extensions = caps.get("extensions")
@@ -117,7 +141,7 @@ def _dispatch(db: Path, method: str, params: dict, control_token: str | None, *,
         raise TaskProtocolError(-32602, "Missing MCP task ID")
     try:
         if method == "tasks/cancel":
-            request_native_release_cancel(db, task_id, control_token=control_token)
+            request_native_release_cancel(db, task_id, control_token=control_token, deliver_to_worker=deliver_cancel_to_worker)
             return {}
         task = read_native_release_task(db, task_id, control_token=control_token)
     except (AuthorityDenied, ValueError):
@@ -131,7 +155,9 @@ def _dispatch(db: Path, method: str, params: dict, control_token: str | None, *,
     return _task_result(task_id, task)
 
 
-def native_release_app(db: Path, *, drop_creation_reply_for: str | None = None) -> Starlette:
+def native_release_app(
+    db: Path, *, drop_creation_reply_for: str | None = None, deliver_cancel_to_worker: bool = False,
+) -> Starlette:
     async def handle(request: Request):
         envelope = {"jsonrpc": "2.0", "id": None}
         status_code = 200
@@ -158,7 +184,7 @@ def native_release_app(db: Path, *, drop_creation_reply_for: str | None = None) 
                 status_code = 400
                 raise TaskProtocolError(-32020, "MCP routing header mismatch")
             result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"),
-                               opaque_task_for=drop_creation_reply_for)
+                               opaque_task_for=drop_creation_reply_for, deliver_cancel_to_worker=deliver_cancel_to_worker)
             if (drop_creation_reply_for is not None and result.get("resultType") == "task"
                     and params["arguments"]["execution_id"] == drop_creation_reply_for):
                 return LostReply()
@@ -234,6 +260,17 @@ class NativeTaskClient:
         if result.get("resultType") != "task" or not isinstance(task_id, str) or not task_id:
             raise RuntimeError("The release tool did not return a native MCP task handle")
         return task_id
+
+    async def lookup(self, execution_id: str, *, control_token: str) -> str:
+        result = await self._call("tools/call", {"name": LOOKUP_TOOL, "arguments": {"execution_id": execution_id}},
+                                  control_token=control_token)
+        evidence = result.get("structuredContent")
+        if result.get("resultType") != "complete" or result.get("isError") is True or not isinstance(evidence, dict) or (
+            evidence.get("execution_id") != execution_id or not isinstance(evidence.get("task_id"), str)
+            or not evidence["task_id"]
+        ):
+            raise RuntimeError("MCP task lookup did not return a handle for this release")
+        return evidence["task_id"]
 
     async def cancel(self, task_id: str, *, control_token: str) -> str:
         result = await self._call("tasks/cancel", {"taskId": task_id}, control_token=control_token)

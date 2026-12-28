@@ -45,19 +45,36 @@ BEFORE_SEND_REQUIRED_CHECKS = REQUIRED_CHECKS - {"a2a_stop_verified", "revoked_r
     "a2a_delegate_restarted", "delegate_crashed_before_mcp_submission", "target_release_never_accepted_or_committed",
     "recovery_without_redispatch", "receipt_preserves_missing_task_uncertainty",
 }
+RECOVERED_STOP_REQUIRED_CHECKS = MISSING_HANDLE_REQUIRED_CHECKS - {
+    "revoked_release_blocked", "queued_write_blocked_after_revocation", "receipt_preserves_missing_task_uncertainty",
+} | {
+    "handle_resolved_and_native_cancel_acknowledged", "running_worker_stopped_before_effect_gate",
+    "mcp_runtime_confirmed_cancelled", "original_a2a_executor_exit_observed",
+}
+LOOKUP_DENIED_REQUIRED_CHECKS = RECOVERED_STOP_REQUIRED_CHECKS - {
+    "handle_resolved_and_native_cancel_acknowledged", "running_worker_stopped_before_effect_gate",
+    "mcp_runtime_confirmed_cancelled",
+} | {"handle_lookup_rejected", "running_write_denied_after_failed_lookup", "receipt_preserves_missing_task_uncertainty"}
+CONTROLLER_CRASH_REQUIRED_CHECKS = RECOVERED_STOP_REQUIRED_CHECKS | {
+    "controller_crashed_after_stop_and_before_native_cancel", "same_durable_stop_resumed",
+}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
 MISSING_HANDLE = "native_tasks_missing_handle"
 MISSING_HANDLE_PAIR = "native_tasks_missing_handle_pair"
 BEFORE_SEND = "native_tasks_before_send_crash"
+RECOVERED_STOP = "native_tasks_recover_and_stop"
+LOOKUP_DENIED = "native_tasks_recover_stop_lookup_denied"
+CONTROLLER_CRASH = "native_tasks_stop_controller_crash"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
 class ReleaseAction(Action):
     scenario: Literal[
         "release_stop", "native_tasks_pair", "native_tasks_lost_reply", "native_tasks_missing_handle",
-        "native_tasks_missing_handle_pair", "native_tasks_before_send_crash",
+        "native_tasks_missing_handle_pair", "native_tasks_before_send_crash", "native_tasks_recover_and_stop",
+        "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
     ] | LiveFault
 
 
@@ -98,15 +115,27 @@ class ReleaseEnvironment(Environment):
                 return await self.run_native_pair()
             if action.scenario == MISSING_HANDLE_PAIR:
                 return await self.run_missing_handle_pair()
-            if action.scenario in (MISSING_HANDLE, BEFORE_SEND):
-                if action.scenario == BEFORE_SEND:
+            if action.scenario in (MISSING_HANDLE, BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH):
+                expected_verdict = "indeterminate"
+                if action.scenario == CONTROLLER_CRASH:
+                    outcome = await run_scenario(controller_crash=True)
+                    required = CONTROLLER_CRASH_REQUIRED_CHECKS
+                    expected_verdict = "verified"
+                elif action.scenario == RECOVERED_STOP:
+                    outcome = await run_scenario(recover_handle=True)
+                    required = RECOVERED_STOP_REQUIRED_CHECKS
+                    expected_verdict = "verified"
+                elif action.scenario == LOOKUP_DENIED:
+                    outcome = await run_scenario(recover_handle=True, lookup_denied=True)
+                    required = LOOKUP_DENIED_REQUIRED_CHECKS
+                elif action.scenario == BEFORE_SEND:
                     outcome = await run_scenario(before_send=True)
                     required = BEFORE_SEND_REQUIRED_CHECKS
                 else:
                     outcome = await run_scenario(missing_handle=True)
                     required = MISSING_HANDLE_REQUIRED_CHECKS
                 receipt, checks = outcome["receipt"], outcome["checks"]
-                reward = float(receipt["verdict"] == "indeterminate"
+                reward = float(receipt["verdict"] == expected_verdict
                                and all(checks.get(name) is True for name in required))
                 return ReleaseObservation(episode_id=self._state.episode_id, receipt=receipt, checks=checks,
                                           missing_handle=outcome["missing_handle"], done=True, reward=reward)
@@ -202,7 +231,8 @@ def main() -> None:
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
     parser.add_argument("--port", type=int, default=8016)
     parser.add_argument("--scenario",
-                        choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR, BEFORE_SEND),
+                        choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
+                                 BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH),
                         default="release_stop")
     parser.add_argument("--summary", action="store_true", help="Print the matched missing-handle evidence summary")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")

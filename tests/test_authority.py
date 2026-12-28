@@ -10,7 +10,9 @@ from unittest.mock import patch
 from ledger import (
     AuthorityDenied,
     ExecutionGrant,
+    accept_workflow_stop,
     cancel_release_job,
+    check_release_grant,
     claim_job,
     commit_released_job,
     connect,
@@ -23,6 +25,7 @@ from ledger import (
     get_state,
     init_db,
     observations,
+    read_workflow_stop,
     release_test_gate,
     revoke_authority,
 )
@@ -90,6 +93,33 @@ class ExecutionAuthorityTest(unittest.TestCase):
             "job_accepted", "worker_claimed", "test_gate_released", "effect_denied",
         ])
         self.assertGreater(events[-1]["seq"], revocation.seq)
+
+    def test_workflow_stop_acceptance_rolls_back_intent_and_revocation_together(self):
+        authorized = create_authorized_execution(self.db)
+        root_id, token = authorized.execution.execution_id, authorized.control_token
+        with closing(connect(self.db)) as conn, conn:
+            conn.execute("""CREATE TRIGGER abort_workflow_stop BEFORE INSERT ON workflow_stops
+                            BEGIN SELECT RAISE(ABORT, 'injected Stop acceptance failure'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "injected Stop acceptance failure"):
+            accept_workflow_stop(self.db, root_id, control_token=token)
+        check_release_grant(self.db, root_id, authorized.grant)
+        self.assertIsNone(read_workflow_stop(self.db, root_id, control_token=token))
+        self.assertEqual(observations(self.db, root_id), [])
+
+        with closing(connect(self.db)) as conn, conn:
+            conn.execute("DROP TRIGGER abort_workflow_stop")
+        with self.assertRaises(AuthorityDenied):
+            accept_workflow_stop(self.db, root_id, control_token=authorized.grant.token)
+        accepted = accept_workflow_stop(self.db, root_id, control_token=token)
+        self.assertEqual(accept_workflow_stop(self.db, root_id, control_token=token), accepted)
+        self.assertEqual(read_workflow_stop(self.db, root_id, control_token=token), accepted)
+        self.assertIsNone(accepted.native_settled_seq)
+        self.assertEqual(observations(self.db, root_id), [
+            {"seq": accepted.request_seq, "kind": "cancel_requested"},
+            {"seq": accepted.revoked_seq, "kind": "authority_revoked"},
+        ])
+        with self.assertRaises(AuthorityDenied):
+            check_release_grant(self.db, root_id, authorized.grant)
 
     def test_control_authority_survives_revocation_and_is_root_scoped(self):
         authorized = create_authorized_execution(self.db)

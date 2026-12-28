@@ -52,7 +52,9 @@ only-include = [
     "LICENSE", "LICENSES", "README.md", "pyproject.toml", "uv.lock", "tests",
     "a2a_fixture.py", "aaif_integration", "benchmark-native-pair.json", "benchmark-native-lost-reply.json",
     "benchmark-native-missing-handle.json", "benchmark-native-missing-handle-pair.json",
-    "benchmark-native-before-send-crash.json",
+    "benchmark-native-before-send-crash.json", "benchmark-native-recovered-stop.json",
+    "benchmark-native-recovered-stop-lookup-denied.json",
+    "benchmark-native-stop-controller-crash.json",
     "benchmarks", "cancellation.py", "demo.py", "ledger.py",
     "mcp_server.py", "verification.py", "verify_demo.py", "worker.py",
 ]

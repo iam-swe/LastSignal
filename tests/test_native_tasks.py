@@ -7,10 +7,11 @@ import unittest
 import httpx
 
 from aaif_integration.native_tasks import CAPABILITIES, EXTENSION, PROTOCOL, VERSION, NativeTaskClient, TaskProtocolError, native_release_app
+from aaif_integration.stop_controller import resume_workflow_stop
 from demo import release_arguments
 from ledger import (
-    claim_job, commit_released_job, connect, create_authorized_execution, create_execution, effect_seq,
-    get_execution, init_db, mark_controller_cancelled, observations, release_test_gate, revoke_authority,
+    accept_workflow_stop, claim_job, commit_released_job, connect, create_authorized_execution, create_execution, effect_seq,
+    get_execution, init_db, mark_controller_cancelled, observations, read_workflow_stop, release_test_gate, revoke_authority,
 )
 from verification import RuntimeEvidence, verify_stop
 
@@ -51,6 +52,7 @@ class NativeTasksTest(unittest.IsolatedAsyncioTestCase):
                 tasks = NativeTaskClient(client, "/mcp")
                 with self.assertRaises(TaskProtocolError):
                     await tasks.status("release", control_token=authority.control_token)
+                self.assertEqual(await tasks.lookup("release", control_token=authority.control_token), handle)
                 self.assertEqual((await tasks.status(handle, control_token=authority.control_token))["status"], "working")
 
             revocation = revoke_authority(db, root, control_token=authority.control_token)
@@ -111,6 +113,99 @@ class NativeTasksTest(unittest.IsolatedAsyncioTestCase):
                     events = [event["kind"] for event in observations(db, "release")]
                     self.assertEqual(events.count("mcp_task_cancel_received"), 1)
                     self.assertNotIn("cancellation_acknowledged", events)
+
+    async def test_control_lookup_after_revocation_and_cancel_running_worker(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authority = create_authorized_execution(db)
+            unrelated = create_authorized_execution(db)
+            root = authority.execution.execution_id
+            transport = httpx.ASGITransport(app=native_release_app(db, deliver_cancel_to_worker=True))
+            async with httpx.AsyncClient(transport=transport, base_url="http://fixture.local") as http:
+                tasks = NativeTaskClient(http, "/mcp")
+                handle = await tasks.start(release_arguments("release", root, authority.grant))
+                self.assertEqual(claim_job(db), "release")
+                revoke_authority(db, root, control_token=authority.control_token)
+                before_lookup = observations(db, "release")
+                for release_id, token in (
+                    ("release", unrelated.control_token), ("release", authority.grant.token),
+                    ("release", ""), ("unknown-release", authority.control_token),
+                ):
+                    with self.assertRaises(TaskProtocolError) as failure:
+                        await tasks.lookup(release_id, control_token=token)
+                    self.assertEqual((failure.exception.code, str(failure.exception)),
+                                     (-32602, "tools/call: Release task unavailable"))
+                token = authority.control_token
+                self.assertEqual(await tasks.lookup("release", control_token=token), handle)
+                self.assertEqual(observations(db, "release"), before_lookup)
+
+                for _ in range(2):
+                    self.assertEqual(await tasks.cancel(handle, control_token=token), "acknowledged")
+                self.assertEqual((await tasks.status(handle, control_token=token))["status"], "working")
+                self.assertTrue(commit_released_job(db, "release"))
+                self.assertEqual((await tasks.status(handle, control_token=token))["status"], "cancelled")
+                self.assertIsNone(effect_seq(db, "release"))
+                events = [event["kind"] for event in observations(db, "release")]
+                self.assertEqual(events[-3:], ["mcp_task_cancel_received", "release_cancel_delivered", "cancellation_acknowledged"])
+                self.assertNotIn("test_gate_released", events)
+
+    async def test_cooperative_native_cancel_removes_queued_job_before_claim(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authority = create_authorized_execution(db)
+            root = authority.execution.execution_id
+            transport = httpx.ASGITransport(app=native_release_app(db, deliver_cancel_to_worker=True))
+            async with httpx.AsyncClient(transport=transport, base_url="http://fixture.local") as http:
+                tasks = NativeTaskClient(http, "/mcp")
+                await tasks.start(release_arguments("release", root, authority.grant))
+                token = authority.control_token
+                handle = await tasks.lookup("release", control_token=token)
+                self.assertEqual(await tasks.cancel(handle, control_token=token), "acknowledged")
+                self.assertEqual((await tasks.status(handle, control_token=token))["status"], "cancelled")
+                self.assertIsNone(claim_job(db))
+                self.assertIsNone(effect_seq(db, "release"))
+
+    async def test_resume_after_lost_cancel_reply_observes_the_same_stop_without_resending(self):
+        methods = []
+
+        async def log_method(request):
+            methods.append(request.headers["Mcp-Method"])
+
+        async def drop_cancel_reply(response):
+            if response.request.headers["Mcp-Method"] == "tasks/cancel":
+                raise httpx.ReadTimeout("Injected loss after native cancellation was accepted", request=response.request)
+
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authorized = create_authorized_execution(db)
+            root_id, token = authorized.execution.execution_id, authorized.control_token
+            transport = httpx.ASGITransport(app=native_release_app(db, deliver_cancel_to_worker=True))
+            async with httpx.AsyncClient(transport=transport, base_url="http://fixture.local", event_hooks={
+                "request": [log_method], "response": [drop_cancel_reply],
+            }) as http:
+                tasks = NativeTaskClient(http, "/mcp")
+                await tasks.start(release_arguments("release", root_id, authorized.grant))
+                accepted = accept_workflow_stop(db, root_id, control_token=token)
+                with self.assertRaises(httpx.ReadTimeout):
+                    await resume_workflow_stop(db, root_id, tasks, control_token=token)
+            self.assertEqual(read_workflow_stop(db, root_id, control_token=token), accepted)
+            self.assertEqual(get_execution(db, "release").state, "cancelled")
+
+            async with httpx.AsyncClient(transport=transport, base_url="http://fixture.local", event_hooks={
+                "request": [log_method],
+            }) as http:
+                tasks = NativeTaskClient(http, "/mcp")
+                result = await resume_workflow_stop(db, root_id, tasks, control_token=token)
+                self.assertEqual(await resume_workflow_stop(db, root_id, tasks, control_token=token), result)
+            self.assertEqual(result["stop"]["request_seq"], accepted.request_seq)
+            self.assertGreater(result["stop"]["native_settled_seq"], accepted.revoked_seq)
+            self.assertEqual(result["releases"]["release"]["terminal_status"], "cancelled")
+            self.assertEqual(methods.count("tasks/cancel"), 1)
+            self.assertEqual([event["kind"] for event in observations(db, "release")].count("job_accepted"), 1)
+            self.assertIsNone(effect_seq(db, "release"))
 
     async def test_task_creation_requires_native_capability_and_matching_headers(self):
         with TemporaryDirectory() as directory:
