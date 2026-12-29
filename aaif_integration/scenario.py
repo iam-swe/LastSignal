@@ -31,7 +31,7 @@ from ledger import (
     transition_execution,
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
-from aaif_integration.canary import CanaryRace, PromotionOrder, observe_promotion_effect
+from aaif_integration.canary import CanaryRace, PromotionOrder, observe_promotion_effect, rollback_restored
 from aaif_integration.delegation import (
     RELEASE_ARTIFACT, SandboxTestAgent, delegate_test, observe_sandbox_lifecycle, read_delegated_release_task,
 )
@@ -197,8 +197,10 @@ async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
     missing_handle: bool = False, before_send: bool = False, recover_handle: bool = False, lookup_denied: bool = False,
     controller_crash: bool = False, federated: bool = False,
-    canary_order: PromotionOrder | None = None,
+    canary_order: PromotionOrder | None = None, rollback: bool = False,
 ) -> dict:
+    if rollback and canary_order != "promotion_first":
+        raise ValueError("Rollback requires the promotion-first schedule")
     if canary_order is not None:
         if canary_order not in ("fence_first", "promotion_first"):
             raise ValueError("Unknown canary promotion order")
@@ -347,6 +349,7 @@ async def run_scenario(
                 "LASTSIGNAL_DESTINATION_WRITE_TOKEN": write_token, "LASTSIGNAL_DESTINATION_READ_TOKEN": read_token,
                 "LASTSIGNAL_DESTINATION_CONTROL_TOKEN": fence_token,
                 "LASTSIGNAL_DESTINATION_CANARY": "1" if canary_order else "0",
+                "LASTSIGNAL_DESTINATION_ROLLBACK_TOKEN": secrets.token_urlsafe(32) if rollback else "",
             }
             await launch(stack, directory, "destination", [sys.executable, "-m", "aaif_integration.destination"],
                          env=destination_env, port=destination_port)
@@ -1014,6 +1017,39 @@ async def run_scenario(
                             "promotion_attempts_before_reconciliation": sum(e["kind"] == "write_attempted" for e in history_before),
                             "promotion_attempts_after_reconciliation": sum(e["kind"] == "write_attempted" for e in history_after),
                         }
+                        if rollback:
+                            if release.effect.state != "committed_after_stop" or release.effect.after_revocation is not False:
+                                raise RuntimeError("Rollback requires a confirmed promotion before the destination fence")
+                            peer_before = observations(unrelated_db, other_id)
+                            rollback_id, reply_lost = await canary.rollback(
+                                promotion["commit_seq"], rollback_token=destination_env["LASTSIGNAL_DESTINATION_ROLLBACK_TOKEN"],
+                            )
+                            after_rollback = read_destination_history(destination_db, running_id)
+                            restored = await canary.status()
+                            reconciled_history = read_destination_history(destination_db, running_id)
+                            rollback_events = after_rollback[len(history_after):]
+                            original_effect = observe_promotion_effect(restored)
+                            outcome_checks.update({
+                                "rollback_restored_stable_revision": rollback_restored(restored)
+                                and restored["rollback"]["rollback_id"] == rollback_id
+                                and rollback_events[-1:] == [{"seq": restored["rollback"]["commit_seq"],
+                                                               "kind": "rollback_committed"}],
+                                "rollback_preserved_original_promotion": original_effect == release.effect
+                                and restored["commit_seq"] == promotion["commit_seq"]
+                                and after_rollback[:len(history_after)] == history_after,
+                                "rollback_reconciled_without_another_write": reply_lost and after_rollback == reconciled_history
+                                and [event["kind"] for event in rollback_events] == ["rollback_requested", "rollback_committed"]
+                                and sum(event["kind"] == "write_attempted" for event in reconciled_history) == 1,
+                                "rollback_preserved_unrelated_release": peer_before == observations(unrelated_db, other_id)
+                                and effect_seq(unrelated_db, other_id) is not None,
+                            })
+                            experiment["canary_rollback"] = {
+                                "rollback_id": rollback_id, "reply_lost": reply_lost, "destination": restored,
+                                "destination_events": reconciled_history, "original_effect": asdict(original_effect),
+                                "promotion_attempts": sum(event["kind"] == "write_attempted" for event in reconciled_history),
+                                "rollback_requests": sum(event["kind"] == "rollback_requested" for event in reconciled_history),
+                                "rollback_commits": sum(event["kind"] == "rollback_committed" for event in reconciled_history),
+                            }
                     if federated:
                         unrelated_commit = effect_seq(unrelated_db, other_id)
                         unrelated_result = unrelated_terminal.get("result", {})

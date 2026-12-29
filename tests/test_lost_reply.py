@@ -1,12 +1,13 @@
 import asyncio
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
 import httpx
 
-from aaif_integration.canary import CanaryRace, observe_promotion_effect, revoke_destination
-from aaif_integration.destination import CANARY_REVISION, STABLE_REVISION, destination_app, read_destination_history
+from aaif_integration.canary import CanaryRace, observe_promotion_effect, revoke_destination, rollback_restored
+from aaif_integration.destination import CANARY_REVISION, STABLE_REVISION, canary_rollback_id, destination_app, read_destination_history
 from aaif_integration.lost_reply import observe_effect
 from ledger import (
     begin_destination_dispatch, claim_job, create_job, effect_seq, get_state, init_db,
@@ -139,3 +140,63 @@ class LostReplyTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(final["stable_revision"], CANARY_REVISION)
                         self.assertIs(observe_promotion_effect(final).after_revocation, False)
                         self.assertLess(final["commit_seq"], final["fence_seq"])
+
+    async def test_canary_rollback_is_fenced_scoped_and_idempotent_after_restart(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "destination.sqlite"
+            options = {"write_token": "write", "read_token": "read", "control_token": "control",
+                       "canary": True, "rollback_token": "rollback"}
+            app = destination_app(db, "release", **options)
+            transport = httpx.ASGITransport(app=app)
+            route = "/operations/release/rollback"
+
+            async def disconnect():
+                return {"type": "http.disconnect"}
+
+            async def fail_if_replied(_message):
+                self.fail("The promotion reply should be lost")
+
+            async with httpx.AsyncClient(transport=transport, base_url="http://destination") as client:
+                race = CanaryRace(client, "http://destination", "release", read_token="read", control_token="control",
+                                  order="promotion_first")
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(app({"type": "http", "method": "POST", "path": "/operations/release",
+                                           "headers": [(b"authorization", b"Bearer write")]}, disconnect, fail_if_replied))
+                    await race.wait_for("attempt_seq")
+                    await race.open_promotion_gate()
+                promoted = await race.status()
+                promotion_seq = promoted["commit_seq"]
+                rollback_id = canary_rollback_id("release", promotion_seq)
+                args = {"promotion_seq": promotion_seq, "rollback_id": rollback_id}
+                credential = {"Authorization": "Bearer rollback"}
+                for token in ("read", "write", "control"):
+                    response = await client.post(route, headers={"Authorization": f"Bearer {token}"}, json=args)
+                    self.assertEqual(response.status_code, 403)
+                self.assertEqual((await client.post(route, headers=credential, json=args)).status_code, 409)
+                fence = await revoke_destination(client, race.url, "release", control_token="control")
+                # Simulate a later writer of the same revision. Its generation makes this rollback stale.
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE stable_releases SET change_seq = ?", (fence["fence_seq"],))
+                self.assertEqual((await client.post(route, headers=credential, json=args)).status_code, 409)
+                self.assertEqual((await race.status())["stable_revision"], CANARY_REVISION)
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE stable_releases SET change_seq = ?", (promotion_seq,))
+
+                with self.assertRaises(TimeoutError):
+                    async with asyncio.timeout(0.2):
+                        await client.post(route, headers=credential, json=args)
+                restored = await race.status()
+                self.assertTrue(rollback_restored(restored))
+                self.assertEqual(observe_promotion_effect(restored).state, "committed_after_stop")
+
+            restarted = destination_app(db, "release", **options)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url="http://destination") as client:
+                reply = await client.post(route, headers=credential, json=args)
+                self.assertEqual(reply.json(), restored["rollback"])
+                other_seq = promotion_seq + 1
+                conflicting = {"promotion_seq": other_seq, "rollback_id": canary_rollback_id("release", other_seq)}
+                self.assertEqual((await client.post(route, headers=credential, json=conflicting)).status_code, 409)
+            kinds = [event["kind"] for event in read_destination_history(db, "release")]
+            self.assertEqual(kinds.count("rollback_committed"), 1)
+            self.assertEqual(kinds.count("effect_committed"), 1)
+            self.assertEqual(kinds.count("write_attempted"), 1)

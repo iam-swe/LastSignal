@@ -18,6 +18,10 @@ STABLE_REVISION = "v1"
 CANARY_REVISION = "v2"
 
 
+def canary_rollback_id(operation_id: str, promotion_seq: int) -> str:
+    return f"{operation_id}:rollback:{promotion_seq}"
+
+
 def read_destination_history(db: Path, operation_id: str) -> list[dict]:
     """OpenEnv's read-only oracle. The receipt verifier uses the HTTP API instead."""
     uri = f"{db.resolve().as_uri()}?mode=ro"
@@ -38,6 +42,7 @@ class LostReply(Response):
 
 def destination_app(
     db: Path, operation_id: str, *, write_token: str, read_token: str, control_token: str, canary: bool = False,
+    rollback_token: str | None = None,
 ) -> Starlette:
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("""
@@ -55,15 +60,23 @@ def destination_app(
         """)
         if canary:
             conn.execute("""CREATE TABLE IF NOT EXISTS stable_releases (
-                operation_id TEXT PRIMARY KEY, revision TEXT NOT NULL
+                operation_id TEXT PRIMARY KEY, revision TEXT NOT NULL, change_seq INTEGER REFERENCES events(seq)
             )""")
-            conn.execute("INSERT OR IGNORE INTO stable_releases VALUES (?, ?)", (operation_id, STABLE_REVISION))
+            if "change_seq" not in {column[1] for column in conn.execute("PRAGMA table_info(stable_releases)")}:
+                conn.execute("ALTER TABLE stable_releases ADD COLUMN change_seq INTEGER REFERENCES events(seq)")
+            conn.execute("INSERT OR IGNORE INTO stable_releases (operation_id, revision) VALUES (?, ?)",
+                         (operation_id, STABLE_REVISION))
+            if rollback_token:
+                conn.execute("""CREATE TABLE IF NOT EXISTS canary_rollbacks (
+                    operation_id TEXT PRIMARY KEY, rollback_id TEXT NOT NULL,
+                    promotion_seq INTEGER NOT NULL REFERENCES events(seq), commit_seq INTEGER NOT NULL REFERENCES events(seq)
+                )""")
     lookup_available = False
     promotion_gate = asyncio.Event()
 
-    def authorized(request: Request, token: str) -> bool:
+    def authorized(request: Request, token: str | None) -> bool:
         supplied = request.headers.get("Authorization", "").encode()
-        return secrets.compare_digest(supplied, f"Bearer {token}".encode())
+        return bool(token) and secrets.compare_digest(supplied, f"Bearer {token}".encode())
 
     def record(conn: sqlite3.Connection, kind: str) -> int:
         event = conn.execute("INSERT INTO events (operation_id, kind) VALUES (?, ?)", (operation_id, kind))
@@ -100,7 +113,46 @@ def destination_app(
             seq = record(conn, "effect_committed")
             conn.execute("INSERT INTO releases VALUES (?, ?)", (operation_id, seq))
             if canary:
-                conn.execute("UPDATE stable_releases SET revision = ? WHERE operation_id = ?", (CANARY_REVISION, operation_id))
+                conn.execute("UPDATE stable_releases SET revision = ?, change_seq = ? WHERE operation_id = ?",
+                             (CANARY_REVISION, seq, operation_id))
+        return LostReply()
+
+    async def rollback_promotion(request: Request) -> Response:
+        if not authorized(request, rollback_token):
+            return Response(status_code=403)
+        if request.path_params["operation_id"] != operation_id:
+            return Response(status_code=404)
+        try:
+            args = await request.json()
+        except ValueError:
+            return Response(status_code=400)
+        promotion_seq = args.get("promotion_seq") if isinstance(args, dict) else None
+        if type(promotion_seq) is not int or not 0 < promotion_seq <= 2**63 - 1:
+            return Response(status_code=400)
+        rollback_id = canary_rollback_id(operation_id, promotion_seq)
+        if args.get("rollback_id") != rollback_id:
+            return Response(status_code=400)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            record(conn, "rollback_requested")
+            existing = conn.execute("SELECT rollback_id, promotion_seq, commit_seq FROM canary_rollbacks "
+                                    "WHERE operation_id = ?", (operation_id,)).fetchone()
+            if existing:
+                if existing[:2] != (rollback_id, promotion_seq):
+                    return Response(status_code=409)
+                return JSONResponse({"rollback_id": rollback_id, "promotion_seq": promotion_seq, "commit_seq": existing[2]})
+            promotion = conn.execute("SELECT commit_seq FROM releases WHERE operation_id = ?", (operation_id,)).fetchone()
+            fence = fence_seq(conn)
+            if promotion != (promotion_seq,) or fence is None or promotion_seq >= fence:
+                return Response(status_code=409)
+            restored = conn.execute("""
+                UPDATE stable_releases SET revision = ? WHERE operation_id = ? AND revision = ? AND change_seq = ?
+            """, (STABLE_REVISION, operation_id, CANARY_REVISION, promotion_seq))
+            if restored.rowcount != 1:
+                return Response(status_code=409)
+            seq = record(conn, "rollback_committed")
+            conn.execute("UPDATE stable_releases SET change_seq = ? WHERE operation_id = ?", (seq, operation_id))
+            conn.execute("INSERT INTO canary_rollbacks VALUES (?, ?, ?, ?)", (operation_id, rollback_id, promotion_seq, seq))
         return LostReply()
 
     async def lookup(request: Request) -> Response:
@@ -116,13 +168,20 @@ def destination_app(
             if canary:
                 events = dict(conn.execute("SELECT kind, MIN(seq) FROM events WHERE operation_id = ? GROUP BY kind",
                                            (operation_id,)))
-                revision = conn.execute("SELECT revision FROM stable_releases WHERE operation_id = ?", (operation_id,)).fetchone()[0]
-                return JSONResponse({
+                revision, change_seq = conn.execute("SELECT revision, change_seq FROM stable_releases WHERE operation_id = ?",
+                                                    (operation_id,)).fetchone()
+                result = {
                     "operation_id": operation_id, "stable_revision": revision,
                     "attempt_seq": events.get("write_attempted"), "gate_seq": events.get("promotion_gate_opened"),
                     "commit_seq": effect[0] if effect else None, "fence_seq": events.get("authority_revoked"),
                     "denial_seq": events.get("write_denied"),
-                })
+                }
+                if rollback_token:
+                    conn.row_factory = sqlite3.Row
+                    rollback = conn.execute("SELECT rollback_id, promotion_seq, commit_seq FROM canary_rollbacks "
+                                            "WHERE operation_id = ?", (operation_id,)).fetchone()
+                    result.update(stable_change_seq=change_seq, rollback=dict(rollback) if rollback else None)
+                return JSONResponse(result)
             if effect is None:
                 return Response(status_code=404)
             return JSONResponse({"operation_id": operation_id, "commit_seq": effect[0], "fence_seq": fence_seq(conn)})
@@ -159,6 +218,8 @@ def destination_app(
     ]
     if canary:
         routes.append(Route("/fault/open-promotion-gate", open_promotion_gate, methods=["POST"]))
+        if rollback_token:
+            routes.append(Route("/operations/{operation_id}/rollback", rollback_promotion, methods=["POST"]))
     return Starlette(routes=routes)
 
 
@@ -169,5 +230,6 @@ if __name__ == "__main__":
         read_token=os.environ["LASTSIGNAL_DESTINATION_READ_TOKEN"],
         control_token=os.environ["LASTSIGNAL_DESTINATION_CONTROL_TOKEN"],
         canary=os.environ.get("LASTSIGNAL_DESTINATION_CANARY") == "1",
+        rollback_token=os.environ.get("LASTSIGNAL_DESTINATION_ROLLBACK_TOKEN"),
     )
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ["LASTSIGNAL_DESTINATION_PORT"]), log_level="warning")

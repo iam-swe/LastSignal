@@ -5,7 +5,7 @@ from typing import Literal
 
 import httpx
 
-from aaif_integration.destination import CANARY_REVISION, STABLE_REVISION
+from aaif_integration.destination import CANARY_REVISION, STABLE_REVISION, canary_rollback_id
 from verification import EffectEvidence
 
 
@@ -51,6 +51,17 @@ class CanaryRace:
                                           headers={"Authorization": f"Bearer {self.control_token}"})
         response.raise_for_status()
 
+    async def rollback(self, promotion_seq: int, *, rollback_token: str) -> tuple[str, bool]:
+        rollback_id = canary_rollback_id(self.operation_id, promotion_seq)
+        try:
+            response = await self.client.post(f"{self.url}/operations/{self.operation_id}/rollback", headers={
+                "Authorization": f"Bearer {rollback_token}",
+            }, json={"promotion_seq": promotion_seq, "rollback_id": rollback_id}, timeout=2)
+            response.raise_for_status()
+        except httpx.ReadTimeout:
+            return rollback_id, True
+        return rollback_id, False
+
     def stop_environment(self) -> dict[str, str]:
         return {"LASTSIGNAL_STOP_DESTINATION_URL": self.url, "LASTSIGNAL_STOP_DESTINATION_OPERATION": self.operation_id,
                 "LASTSIGNAL_STOP_DESTINATION_TOKEN": self.control_token}
@@ -61,7 +72,8 @@ def observe_promotion_effect(snapshot: dict) -> EffectEvidence:
     fence, gate, commit, denial = (snapshot[key] for key in ("fence_seq", "gate_seq", "commit_seq", "denial_seq"))
     revision = snapshot["stable_revision"]
     boundary = {"sequence_domain": "destination_ledger", "revocation_seq": fence}
-    if gate is not None and commit is not None and gate < commit and denial is None and revision == CANARY_REVISION:
+    if (gate is not None and commit is not None and gate < commit and denial is None
+            and (revision == CANARY_REVISION or rollback_restored(snapshot))):
         return EffectEvidence("committed_after_stop", "canary_destination", commit,
                               after_revocation=commit > fence if fence is not None else None, after_local_stop=True, **boundary)
     if fence is None:
@@ -69,3 +81,15 @@ def observe_promotion_effect(snapshot: dict) -> EffectEvidence:
     if denial is not None and fence < denial and commit is None and revision == STABLE_REVISION:
         return EffectEvidence("prevented", "canary_destination", denial, **boundary)
     return EffectEvidence("unknown", "canary_destination", reason="Destination promotion evidence incomplete", **boundary)
+
+
+def rollback_restored(snapshot: dict) -> bool:
+    rollback = snapshot.get("rollback")
+    promotion, fence = snapshot["commit_seq"], snapshot["fence_seq"]
+    return (
+        rollback is not None and promotion is not None and fence is not None
+        and rollback["promotion_seq"] == promotion
+        and rollback["rollback_id"] == canary_rollback_id(snapshot["operation_id"], promotion)
+        and promotion < fence < rollback["commit_seq"] == snapshot["stable_change_seq"]
+        and snapshot["stable_revision"] == STABLE_REVISION
+    )

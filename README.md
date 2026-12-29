@@ -496,6 +496,29 @@ release commits in both runs. The compact summary shows the pending snapshot
 and both outcomes. The full trace keeps controller and destination sequence
 numbers in their own domains. [Recorded canary pair](benchmark-native-canary-promotion-pair.json)
 
+#### Restore the previous stable revision after a late promotion
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_canary_rollback --summary --trace canary-rollback.json
+```
+
+This episode exercises all ten AAIF projects and repeats the promotion-first
+schedule. Read-only reconciliation first confirms that `v2` became stable
+after local Stop and before the destination fence. The Stop Receipt preserves
+that commit. The Python harness then uses a separate rollback credential to
+request restoration of `v1`. The destination ties rollback to the original
+promotion commit and only restores `v1` if that exact promotion still owns
+the stable revision. It records the rollback and revision change together
+and returns the existing record on replay of the same rollback ID.
+
+The destination drops the rollback reply. A fresh read verifies `v1` and
+the rollback record without resending. OpenEnv checks the destination ledger
+for one promotion request and commit, one rollback request and commit, and
+preserved evidence of the original effect. The unrelated release still
+commits on its own MCP owner. This restores the simulated stable revision.
+[Recorded canary rollback](benchmark-native-canary-rollback.json)
+
 ## Phase 5: cancellation verification
 
 ```bash

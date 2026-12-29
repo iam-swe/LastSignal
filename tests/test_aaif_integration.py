@@ -21,7 +21,7 @@ from aaif_integration.openenv_app import (
     LOOKUP_DENIED_REQUIRED_CHECKS,
     LOST_REPLY_REQUIRED_CHECKS,
     MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS, NATIVE_REQUIRED_CHECKS, RECOVERED_STOP_REQUIRED_CHECKS,
-    REQUIRED_CHECKS, run_episode,
+    REQUIRED_CHECKS, ROLLBACK_REQUIRED_CHECKS, run_episode,
 )
 from aaif_integration.restart_delegate import RestartableReleaseAgent, read_intent
 from ledger import create_authorized_execution, create_execution, get_execution, init_db, revoke_authority
@@ -289,4 +289,16 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.kwargs for call in run.await_args_list], [
                     {"canary_order": "fence_first"}, {"canary_order": "promotion_first"},
                 ])
+                self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)
+
+    async def test_canary_rollback_requires_restoration_without_duplicate_writes(self):
+        for missing in (None, "rollback_restored_stable_revision", "rollback_preserved_original_promotion",
+                        "rollback_reconciled_without_another_write", "unrelated_release_committed"):
+            with self.subTest(missing=missing), patch("aaif_integration.openenv_app.run_scenario", return_value={
+                "receipt": {"verdict": "effect_committed_after_stop"}, "missing_handle": {},
+                "canary_promotion": {}, "canary_rollback": {},
+                "checks": {name: name != missing for name in ROLLBACK_REQUIRED_CHECKS},
+            }) as run:
+                result = await run_episode("native_tasks_canary_rollback")
+                run.assert_awaited_once_with(canary_order="promotion_first", rollback=True)
                 self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)
