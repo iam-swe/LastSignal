@@ -1,6 +1,6 @@
 import unittest
 
-from benchmarks.__main__ import benchmark, latency, run_trial, summarize
+from benchmarks.__main__ import benchmark, latency, run_trial, summarize, validate
 
 
 class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
@@ -33,6 +33,13 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(effect)
                 else:
                     self.assertTrue(effect is None or effect < fence)
+
+    def test_race_validation_uses_the_local_stop_boundary(self):
+        outcome = {"post_stop_effects": 1, "post_fence_effects": 0, "false_success": False,
+                   "receipt_verdict": "effect_committed_after_stop"}
+        validate("T08-race", "verified", outcome)
+        with self.assertRaisesRegex(RuntimeError, "Expected effect_committed_after_stop"):
+            validate("T08-race", "verified", {**outcome, "receipt_verdict": "verified"})
 
     def test_latency_excludes_censored_samples(self):
         self.assertEqual(latency([1.0, None, 4.0]), {"samples": 2, "median_ms": 2.5, "p95_ms": 4.0})

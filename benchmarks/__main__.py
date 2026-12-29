@@ -67,6 +67,8 @@ def validate(case: str, mode: str, outcome: dict) -> None:
     if mode != "verified":
         return
     expected = {"T03": "partially_cancelled", "T13": "indeterminate"}.get(case, "verified")
+    if case == "T08-race" and outcome["post_stop_effects"]:
+        expected = "effect_committed_after_stop"
     require(outcome["receipt_verdict"] == expected, f"Expected {expected}, got {outcome['receipt_verdict']}")
     require(not outcome["false_success"], "The Stop Receipt reported a false success")
 

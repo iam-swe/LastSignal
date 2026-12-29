@@ -118,6 +118,42 @@ to show local overhead. The live episode durations include service startup.
 These timings describe the measured host and scripted workloads. Trial
 errors and failed live episode checks produce a nonzero exit.
 
+### Expanded Stop Receipt v2 benchmark
+
+Run ten repetitions with each of the first two shuffle seeds and five with the
+third seed to cover 1,600 scripted trials and 100 no-Stop controls. Each seed
+runs the same 16 schedules in all four modes in a different order. Run the
+matched canary and rollback episodes separately to exercise the live AAIF stack.
+
+```bash
+mkdir -p benchmark-results
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 10 --seed 7 --output benchmark-results/receipt-v2-seed-7.json
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 10 --seed 23 --output benchmark-results/receipt-v2-seed-23.json
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 5 --seed 41 --output benchmark-results/receipt-v2-seed-41.json
+```
+
+Count false confirmations among affirmative reports (`stopped` for the
+baselines and `verified` for the Stop Receipt mode). The benchmark checks
+those reports against local Stop and counts commits after durable revocation
+separately. In `T08-race`, a known commit between those boundaries must be
+reported as `effect_committed_after_stop`.
+
+All three recorded batches completed with zero trial errors.
+
+| Mode | False confirmations / affirmative reports | Effects after local Stop | Effects after revocation |
+| --- | ---: | ---: | ---: |
+| Controller only | 277/400 | 152 | — |
+| Cooperative cancellation | 53/250 | 128 | — |
+| Cooperative plus fencing | 53/250 | 3 | 0 |
+| Fencing plus evidence verification | 0/346 | 4 | 0 |
+
+The verified mode ran 400 trials and issued 346 `verified` receipts,
+25 `partially_cancelled`, 25 `indeterminate`, and four
+`effect_committed_after_stop`. Each of the four late commits preceded
+revocation. All 25 unrelated releases committed in each mode. The counts
+describe these scripted schedules. The contended SQLite schedule can pick a
+different transaction order on another run.
+
 ## Phase 6: AAIF integration episode
 
 Phase 6 runs all ten AAIF projects in one synthetic release exercise. It uses
@@ -555,7 +591,7 @@ Stop before dispatch, which is the evidence for `after_local_stop` in that case.
 | `verified` | Every registered operation in scope has terminal runtime evidence, each direct effect is accounted for, and none was observed to commit after the applicable Stop boundary. |
 | `partially_cancelled` / `cancellation_pending` | Runtime evidence shows work still active. Partial cancellation also has settled work. |
 | `effect_committed_after_stop` | The effect record and its commit event establish a commit after the Stop boundary. |
-| `indeterminate` | A required status or effect source is missing, unreachable, or inconsistent. |
+| `indeterminate` | A required status or effect source is missing, unreachable, or inconsistent, or a finished task still has a pending destination effect. |
 | `not_requested` | The ledger contains no applicable local Stop, cancellation request, or revocation. |
 
 The receipt reports runtime quiescence and effect evidence separately. It

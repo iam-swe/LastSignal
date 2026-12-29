@@ -234,7 +234,11 @@ async def verify_stop(
         verdict = "not_requested"
     elif any(operation.effect.state == "committed_after_stop" for operation in operations):
         verdict = "effect_committed_after_stop"
-    elif unknown_runtime or any(operation.effect.state == "unknown" for operation in operations):
+    elif unknown_runtime or any(
+        operation.effect.state == "unknown"
+        or (operation.effect.state == "pending" and operation.runtime.state in TERMINAL_RUNTIME_STATES)
+        for operation in operations
+    ):
         verdict = "indeterminate"
     elif active:
         some_settled = any(operation.runtime.state in TERMINAL_RUNTIME_STATES for operation in operations)

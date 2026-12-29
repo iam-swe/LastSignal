@@ -26,7 +26,7 @@ from ledger import (
     revoke_authority,
     transition_execution,
 )
-from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
+from verification import EffectEvidence, RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
 
 
 class StopReceiptTest(unittest.IsolatedAsyncioTestCase):
@@ -206,6 +206,19 @@ class StopReceiptTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt.verdict, "indeterminate")
         self.assertEqual(receipt.quiescence, "verified")
         self.assertEqual(receipt.operations[0].effect.state, "unknown")
+
+    async def test_terminal_release_with_pending_destination_effect_is_indeterminate(self):
+        create_job(self.db, "release")
+        request_cancellation(self.db, "release")
+        for state in ("completed", "failed"):
+            async def pending_release(_execution):
+                return RuntimeEvidence(state, "mcp_tasks_get"), EffectEvidence("pending", "destination")
+
+            with self.subTest(state=state):
+                receipt = await verify_stop(self.db, "release", release_probes={"release": pending_release})
+                self.assertEqual(receipt.quiescence, "verified")
+                self.assertEqual(receipt.operations[0].effect.state, "pending")
+                self.assertEqual(receipt.verdict, "indeterminate")
 
     async def test_probe_timeout_does_not_change_registry_or_verify_stop(self):
         sandbox = create_execution(self.db, kind="sandbox")
