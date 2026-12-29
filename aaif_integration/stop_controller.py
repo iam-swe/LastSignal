@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import httpx
 
+from aaif_integration.canary import revoke_destination
 from aaif_integration.native_tasks import NativeTaskClient
 from ledger import accept_workflow_stop, read_workflow_native_releases, read_workflow_stop, record_workflow_native_settlement
 
@@ -19,6 +21,7 @@ TERMINAL_TASK_STATES = {"cancelled", "completed", "failed"}
 
 async def resume_workflow_stop(
     db: Path, root_id: str, native_tasks: NativeTaskClient, *, control_token: str, timeout: float = 15,
+    fence_destination: Callable[[], Awaitable[dict]] | None = None,
 ) -> dict:
     """Resume from durable intent without a release submit operation."""
     stop = read_workflow_stop(db, root_id, control_token=control_token)
@@ -26,6 +29,7 @@ async def resume_workflow_stop(
         raise ValueError("No accepted workflow Stop to resume")
     releases = {}
     async with asyncio.timeout(timeout):
+        destination_fence = await fence_destination() if fence_destination else None
         for execution_id in read_workflow_native_releases(db, stop, control_token=control_token):
             handle = await native_tasks.lookup(execution_id, control_token=control_token)
             current = await native_tasks.status(handle, control_token=control_token)
@@ -43,7 +47,8 @@ async def resume_workflow_stop(
                 "cancel_reply": acknowledgement, "terminal_status": current["status"],
             }
     settled = record_workflow_native_settlement(db, stop, control_token=control_token)
-    return {"stop": asdict(settled), "releases": releases}
+    return {"stop": asdict(settled), "releases": releases,
+            **({"destination_fence": destination_fence} if destination_fence is not None else {})}
 
 
 async def run(*, accept: bool, pause_after_accept: bool) -> dict:
@@ -58,7 +63,15 @@ async def run(*, accept: bool, pause_after_accept: bool) -> dict:
     async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
         tasks = NativeTaskClient(client, os.environ["LASTSIGNAL_STOP_TASKS_URL"],
                                  target=os.environ.get("LASTSIGNAL_STOP_MCP_TARGET") or None)
-        return await resume_workflow_stop(db, root_id, tasks, control_token=control_token)
+        destination_url = os.environ.get("LASTSIGNAL_STOP_DESTINATION_URL")
+
+        async def fence_destination():
+            return await revoke_destination(client, destination_url, os.environ["LASTSIGNAL_STOP_DESTINATION_OPERATION"],
+                                            control_token=os.environ["LASTSIGNAL_STOP_DESTINATION_TOKEN"])
+
+        return await resume_workflow_stop(db, root_id, tasks, control_token=control_token,
+                                          fence_destination=fence_destination if destination_url else None,
+                                          timeout=20 if destination_url else 15)
 
 
 def main() -> None:

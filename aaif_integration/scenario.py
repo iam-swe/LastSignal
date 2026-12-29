@@ -31,10 +31,11 @@ from ledger import (
     transition_execution,
 )
 from verification import RuntimeEvidence, observe_a2a_task, observe_local_task, verify_stop
+from aaif_integration.canary import CanaryRace, PromotionOrder, observe_promotion_effect
 from aaif_integration.delegation import (
     RELEASE_ARTIFACT, SandboxTestAgent, delegate_test, observe_sandbox_lifecycle, read_delegated_release_task,
 )
-from aaif_integration.destination import read_destination_history
+from aaif_integration.destination import CANARY_REVISION, STABLE_REVISION, read_destination_history
 from aaif_integration.gateway import start_policy
 from aaif_integration.lost_reply import observe_effect, observe_task
 from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
@@ -49,6 +50,7 @@ LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"
 PAIRED_RELEASE_ID = "release-native-mcp-pair"
 LOST_REPLY_RELEASE_ID = "release-native-lost-reply"
 MISSING_HANDLE_RELEASE_ID = "release-native-missing-handle"
+CANARY_RELEASE_ID = "release-canary-promotion"
 NATIVE_RELEASE_TARGET = "release-tasks"
 UNRELATED_RELEASE_TARGET = "unrelated-tasks"
 MASK_TASK_STATUS = """    mcpAuthorization:
@@ -134,10 +136,14 @@ async def wait_for_model(stream_task: asyncio.Task, started: asyncio.Event) -> N
 
 async def recover_stop_after_controller_crash(
     stack, directory: Path, db: Path, *, root_id: str, control_token: str, tasks: NativeTaskClient, release_id: str,
+    canary: CanaryRace | None = None,
 ) -> dict:
     env = {**os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_STOP_ROOT": root_id,
            "LASTSIGNAL_STOP_CONTROL_TOKEN": control_token, "LASTSIGNAL_STOP_TASKS_URL": tasks.url,
            "LASTSIGNAL_STOP_MCP_TARGET": tasks.target or ""}
+    env.pop("LASTSIGNAL_STOP_DESTINATION_URL", None)
+    if canary:
+        env.update(canary.stop_environment())
     command = [sys.executable, "-m", "aaif_integration.stop_controller"]
     original = await launch(stack, directory, "stop-original", [*command, "--accept", "--pause-after-accept"], env=env)
     await eventually(lambda: read_workflow_stop(db, root_id, control_token=control_token) is not None
@@ -149,15 +155,29 @@ async def recover_stop_after_controller_crash(
     await asyncio.to_thread(original.wait, 5)
     persisted = read_workflow_stop(db, root_id, control_token=control_token)
     cancel_events = [event for event in observations(db, release_id) if event["kind"] == "mcp_task_cancel_received"]
+    expected_state = "destination_in_flight" if canary else "running"
     if (persisted != accepted or persisted.native_settled_seq is not None or cancel_events
-            or get_state(db, release_id) != "running" or effect_seq(db, release_id) is not None):
+            or get_state(db, release_id) != expected_state or effect_seq(db, release_id) is not None):
         raise RuntimeError("Expected the same durable Stop and a running, unwritten release at the crash point")
     with closing(connect(db)) as conn, conn:
         crash_seq = record(conn, root_id, "stop_controller_exit_observed")
 
+    if canary:
+        pending = await canary.status()
+        if pending["attempt_seq"] is None or any(pending[field] is not None for field in ("fence_seq", "gate_seq", "commit_seq")):
+            raise RuntimeError("Expected an in-flight promotion with destination revocation still pending")
+        if canary.order == "promotion_first":
+            await canary.open_promotion_gate()
+            await canary.wait_for("commit_seq")
+
     # A replacement starts in resume-only mode with configuration and the same ledger.
     report_path = directory / "stop-recovery.json"
     restarted = await launch(stack, directory, "stop-restarted", [*command, "--report", str(report_path)], env=env)
+    if canary and canary.order == "fence_first":
+        await canary.wait_for("fence_seq")
+        await eventually(lambda: any(e["kind"] == "mcp_task_cancel_received" for e in observations(db, release_id))
+                         or restarted.poll() is not None, timeout=5)
+        await canary.open_promotion_gate()
     await eventually(lambda: restarted.poll() is not None, timeout=25)
     if restarted.returncode != 0:
         raise RuntimeError(f"The replacement Stop controller exited with code {restarted.returncode}")
@@ -167,6 +187,9 @@ async def recover_stop_after_controller_crash(
         "accepted_stop": asdict(accepted), "persisted_after_crash": asdict(persisted), "crash_observed_seq": crash_seq,
         "native_cancels_before_resume": len(cancel_events), "resumed_stop": result["stop"],
         "release_control": result["releases"][release_id],
+        **({"pending_destination_stop": {"status": "pending", "stop_request_seq": accepted.request_seq,
+                                        "controller_revoked_seq": accepted.revoked_seq, "destination": pending},
+            "destination_fence": result["destination_fence"]} if canary else {}),
     }
 
 
@@ -174,7 +197,12 @@ async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
     missing_handle: bool = False, before_send: bool = False, recover_handle: bool = False, lookup_denied: bool = False,
     controller_crash: bool = False, federated: bool = False,
+    canary_order: PromotionOrder | None = None,
 ) -> dict:
+    if canary_order is not None:
+        if canary_order not in ("fence_first", "promotion_first"):
+            raise ValueError("Unknown canary promotion order")
+        federated = True
     if federated:
         controller_crash = True
     if controller_crash:
@@ -218,7 +246,7 @@ async def run_scenario(
         goose = create_execution(db, kind="goose_review", parent_id=root_id, grant=authority.grant)
         native = revoke_native is not None or lost_reply or missing_handle
         if native:
-            running_id = MISSING_HANDLE_RELEASE_ID if missing_handle else (
+            running_id = CANARY_RELEASE_ID if canary_order else MISSING_HANDLE_RELEASE_ID if missing_handle else (
                 LOST_REPLY_RELEASE_ID if lost_reply else PAIRED_RELEASE_ID
             )
             other_id, late_id = "release-unrelated", "release-late-proposal"
@@ -308,7 +336,7 @@ async def run_scenario(
                      env=mcp_env, port=mcp_port)
         worker_env = mcp_env.copy()
         worker_env.pop("LASTSIGNAL_DESTINATION_OPERATION", None)
-        if lost_reply:
+        if lost_reply or canary_order:
             destination_port = free_port()
             destination_url = local_url(destination_port)
             destination_db = directory / "destination.sqlite"
@@ -318,11 +346,13 @@ async def run_scenario(
                 "LASTSIGNAL_DESTINATION_DB": str(destination_db), "LASTSIGNAL_DESTINATION_PORT": str(destination_port),
                 "LASTSIGNAL_DESTINATION_WRITE_TOKEN": write_token, "LASTSIGNAL_DESTINATION_READ_TOKEN": read_token,
                 "LASTSIGNAL_DESTINATION_CONTROL_TOKEN": fence_token,
+                "LASTSIGNAL_DESTINATION_CANARY": "1" if canary_order else "0",
             }
             await launch(stack, directory, "destination", [sys.executable, "-m", "aaif_integration.destination"],
                          env=destination_env, port=destination_port)
             worker_env.update(LASTSIGNAL_DESTINATION_OPERATION=running_id, LASTSIGNAL_DESTINATION_URL=destination_url,
-                              LASTSIGNAL_DESTINATION_WRITE_TOKEN=write_token)
+                              LASTSIGNAL_DESTINATION_WRITE_TOKEN=write_token,
+                              LASTSIGNAL_DESTINATION_CANARY="1" if canary_order else "0")
         async def start_worker(*, worker_db: Path = db, name: str = "worker"):
             job_count = "1" if before_send or federated else "2"
             command = [sys.executable, str(ROOT / "worker.py"), "--jobs", job_count]
@@ -376,6 +406,8 @@ async def run_scenario(
                 raise RuntimeError("Goose review route admitted a control operation")
 
         async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
+            canary = CanaryRace(client, destination_url, running_id, read_token=read_token, control_token=fence_token,
+                               order=canary_order) if canary_order else None
             if missing_handle:
                 delegate_env = {
                     **os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_DELEGATE_PORT": str(a2a_port),
@@ -486,6 +518,9 @@ async def run_scenario(
             try:
                 await wait_for_model(stream, model_started)
                 await wait_for_model(cancel_stream, cancel_model_started)
+                if canary:
+                    release_test_gate(db, running_id)
+                    await canary.wait_for("attempt_seq")
                 controller.cancel()
                 await asyncio.gather(controller, return_exceptions=True)
                 mark_controller_cancelled(db, root_id if before_send else running_id)
@@ -541,7 +576,7 @@ async def run_scenario(
                 if controller_crash:
                     stop_recovery = await recover_stop_after_controller_crash(
                         stack, directory, db, root_id=root_id, control_token=authority.control_token,
-                        tasks=native_tasks, release_id=running_id,
+                        tasks=native_tasks, release_id=running_id, canary=canary,
                     )
                     revoked_seq = stop_recovery["resumed_stop"]["revoked_seq"]
                     release_control = stop_recovery["release_control"]
@@ -614,11 +649,12 @@ async def run_scenario(
                 if recover_handle:
                     if not controller_crash:
                         native_delivery = next(item for item in delivered if item["kind"] == "mcp_release")
-                    try:
-                        await eventually(lambda: get_state(db, running_id) == "cancelled", timeout=5)
-                    except TimeoutError:
-                        # The retired grant still protects the effect if cancellation could not settle the worker.
-                        release_test_gate(db, running_id)
+                    if not canary:
+                        try:
+                            await eventually(lambda: get_state(db, running_id) == "cancelled", timeout=5)
+                        except TimeoutError:
+                            # The retired grant still protects the effect if cancellation could not settle the worker.
+                            release_test_gate(db, running_id)
                 elif missing_handle:
                     worker = await start_worker()
                 if not lost_reply and not before_send and not recover_handle:
@@ -711,6 +747,17 @@ async def run_scenario(
                         "destination_write_attempts_after_refresh": sum(e["kind"] == "write_attempted" for e in history_after),
                         "unrelated_effect_commit_seq": effect_seq(db, other_id),
                     }}
+                elif canary:
+                    history_before = read_destination_history(destination_db, running_id)
+                    promotion = await canary.status()
+
+                    async def observe_canary_release(_execution):
+                        runtime_evidence = await observe_task(native_tasks, release_task_id, control_token=authority.control_token)
+                        return runtime_evidence, observe_promotion_effect(promotion)
+
+                    receipt = await verify_stop(db, root_id, probes, compute_only_ids=compute_only,
+                                                release_probes={running_id: observe_canary_release})
+                    history_after = read_destination_history(destination_db, running_id)
                 else:
                     receipt = await verify_stop(db, root_id, probes, compute_only_ids=compute_only)
                 runtime = {operation.execution_id: operation.runtime for operation in receipt.operations}
@@ -788,7 +835,48 @@ async def run_scenario(
                             and runtime[agent.execution_id].source == "dedicated_a2a_delegate_process_exit",
                         }
                         running_at_stop = sequence["worker_claimed"] < stop < receipt.cancel_requested_seq < revoked_seq
-                        if lookup_denied:
+                        if canary:
+                            pending = stop_recovery["pending_destination_stop"]
+                            pending_view = pending["destination"]
+                            fence = promotion["fence_seq"]
+                            gate = promotion["gate_seq"]
+                            destination_kinds = [event["kind"] for event in history_after]
+                            fence_first = canary.order == "fence_first"
+                            native_terminal = "completed" if fence_first else "failed"
+                            local_settlement = "destination_promotion_denied" if fence_first else "destination_reply_lost"
+                            local_settled_seq = sequence.get(local_settlement)
+                            verdict = "verified" if fence_first else "effect_committed_after_stop"
+                            outcome_checks.update({
+                                "handle_resolved_and_native_cancel_acknowledged": bool(release_task_id)
+                                and native_delivery.get("response") == "acknowledged"
+                                and kinds.count("mcp_task_cancel_received") == 1,
+                                "stop_pending_at_destination": running_at_stop and pending["status"] == "pending"
+                                and pending["stop_request_seq"] == receipt.cancel_requested_seq
+                                and pending["controller_revoked_seq"] == revoked_seq
+                                and sequence["destination_dispatch_started"] < stop
+                                and pending_view["stable_revision"] == STABLE_REVISION
+                                and pending_view["attempt_seq"] is not None and pending_view["fence_seq"] is None
+                                and pending_view["commit_seq"] is None and pending_view["denial_seq"] is None
+                                and pending_view["gate_seq"] is None,
+                                "destination_fence_confirmed": stop_recovery["destination_fence"] == {
+                                    "operation_id": running_id, "fence_seq": fence,
+                                } and type(fence) is int and destination_kinds.count("authority_revoked") == 1,
+                                "promotion_reconciliation_did_not_write": history_before == history_after
+                                and destination_kinds.count("write_attempted") == 1 and commit is None,
+                                "canary_outcome_matches_destination_order": receipt.verdict == verdict
+                                and release.runtime.reported_state == native_terminal and gate is not None and fence is not None
+                                and local_settled_seq is not None and (
+                                    promotion["stable_revision"] == STABLE_REVISION and release.effect.state == "prevented"
+                                    and promotion["denial_seq"] is not None and fence < gate < promotion["denial_seq"]
+                                    and promotion["commit_seq"] is None and "effect_committed" not in destination_kinds
+                                    if fence_first else
+                                    promotion["stable_revision"] == CANARY_REVISION and release.effect.state == "committed_after_stop"
+                                    and promotion["commit_seq"] is not None and gate < promotion["commit_seq"] < fence
+                                    and promotion["denial_seq"] is None and destination_kinds.count("effect_committed") == 1
+                                    and release.effect.after_revocation is False
+                                ),
+                            })
+                        elif lookup_denied:
                             outcome_checks.update({
                                 "handle_lookup_rejected": release_task_id is None and native_delivery["delivery"] == "failed"
                                 and native_delivery.get("error") == "tools/call: unknown resource"
@@ -814,6 +902,9 @@ async def run_scenario(
                                 and release.effect.state == "not_committed",
                             })
                         if controller_crash:
+                            if not canary:
+                                native_terminal = "cancelled"
+                                local_settled_seq = sequence.get("cancellation_acknowledged")
                             accepted = stop_recovery["accepted_stop"]
                             resumed = stop_recovery["resumed_stop"]
                             root_events = [event["kind"] for event in observations(db, root_id)]
@@ -829,8 +920,8 @@ async def run_scenario(
                                     and resumed["root_id"] == accepted["root_id"] == root_id
                                     and resumed["request_seq"] == accepted["request_seq"] == receipt.cancel_requested_seq
                                     and resumed["revoked_seq"] == accepted["revoked_seq"] == revoked_seq
-                                    and resumed["native_settled_seq"] > sequence["cancellation_acknowledged"]
-                                    and stop_recovery["release_control"]["terminal_status"] == "cancelled"
+                                    and local_settled_seq is not None and resumed["native_settled_seq"] > local_settled_seq
+                                    and stop_recovery["release_control"]["terminal_status"] == native_terminal
                                     and root_events.count("cancel_requested") == 1
                                     and root_events.count("authority_revoked") == 1
                                     and root_events.count("workflow_stop_native_settled") == 1
@@ -915,6 +1006,14 @@ async def run_scenario(
                         }
                     if controller_crash:
                         experiment["missing_handle"]["controller_crash_recovery"] = stop_recovery
+                    if canary:
+                        experiment["canary_promotion"] = {
+                            "operation_id": running_id, "order": canary.order,
+                            "pending_stop": stop_recovery["pending_destination_stop"], "destination": promotion,
+                            "destination_events": history_after,
+                            "promotion_attempts_before_reconciliation": sum(e["kind"] == "write_attempted" for e in history_before),
+                            "promotion_attempts_after_reconciliation": sum(e["kind"] == "write_attempted" for e in history_after),
+                        }
                     if federated:
                         unrelated_commit = effect_seq(unrelated_db, other_id)
                         unrelated_result = unrelated_terminal.get("result", {})

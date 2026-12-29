@@ -469,6 +469,33 @@ then reports `completed` after its gate opens. Its own ledger records the
 commit. The two ledgers have independent sequence numbers.
 [Recorded federated run](benchmark-native-federated-stop-controller-crash.json)
 
+#### Race a canary promotion against independent destination revocation
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_canary_promotion_pair --summary --trace canary-promotion-pair.json
+```
+
+Both runs exercise all ten AAIF projects, reuse the federated controller crash,
+and send one promotion request to a separate HTTP destination. The destination
+records the request while its promotion gate is closed. After Stop is durable
+and the controller crashes, a read-only lookup shows `pending` with `v1` still
+stable and no destination fence. The replacement resumes the same Stop,
+requests the destination fence, and reconciles the native MCP task.
+
+| First event at the destination | Stable revision | Receipt |
+| --- | --- | --- |
+| The destination fences the operation before allowing the write | `v1` | `verified`, effect `prevented` |
+| The original promotion commits and its HTTP reply is lost before the destination fence | `v2` | `effect_committed_after_stop`, with `after_revocation: false` for the destination fence |
+
+The destination changes the stable revision in the same transaction that
+records the promotion. OpenEnv compares the read-only status API against the
+destination's SQLite events. The promotion attempt count stays `1 → 1` across
+reconciliation. The other MCP owner receives zero cancels and its unrelated
+release commits in both runs. The compact summary shows the pending snapshot
+and both outcomes. The full trace keeps controller and destination sequence
+numbers in their own domains. [Recorded canary pair](benchmark-native-canary-promotion-pair.json)
+
 ## Phase 5: cancellation verification
 
 ```bash

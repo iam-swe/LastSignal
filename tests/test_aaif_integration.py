@@ -17,7 +17,8 @@ from opensandbox.config import ConnectionConfig
 
 from aaif_integration.gateway import ReleasePolicy, messages
 from aaif_integration.openenv_app import (
-    BEFORE_SEND_REQUIRED_CHECKS, CONTROLLER_CRASH_REQUIRED_CHECKS, FEDERATED_REQUIRED_CHECKS, LOOKUP_DENIED_REQUIRED_CHECKS,
+    BEFORE_SEND_REQUIRED_CHECKS, CANARY_REQUIRED_CHECKS, CONTROLLER_CRASH_REQUIRED_CHECKS, FEDERATED_REQUIRED_CHECKS,
+    LOOKUP_DENIED_REQUIRED_CHECKS,
     LOST_REPLY_REQUIRED_CHECKS,
     MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS, NATIVE_REQUIRED_CHECKS, RECOVERED_STOP_REQUIRED_CHECKS,
     REQUIRED_CHECKS, run_episode,
@@ -272,4 +273,20 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             }) as run:
                 result = await run_episode("native_tasks_federated_stop_controller_crash")
                 run.assert_awaited_once_with(federated=True)
+                self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)
+
+    async def test_canary_pair_requires_both_orders_pending_and_no_repeat_promotion(self):
+        checks = dict.fromkeys(CANARY_REQUIRED_CHECKS, True)
+        fenced = {"receipt": {"verdict": "verified"}, "checks": checks,
+                  "canary_promotion": {"operation_id": "canary", "order": "fence_first"}}
+        promoted = {"receipt": {"verdict": "effect_committed_after_stop"},
+                    "canary_promotion": {"operation_id": "canary", "order": "promotion_first"}}
+        for missing in (None, "stop_pending_at_destination", "promotion_reconciliation_did_not_write",
+                        "canary_outcome_matches_destination_order", "unrelated_release_committed"):
+            outcome = {**promoted, "checks": {name: name != missing for name in checks}}
+            with self.subTest(missing=missing), patch("aaif_integration.openenv_app.run_scenario", side_effect=[fenced, outcome]) as run:
+                result = await run_episode("native_tasks_canary_promotion_pair")
+                self.assertEqual([call.kwargs for call in run.await_args_list], [
+                    {"canary_order": "fence_first"}, {"canary_order": "promotion_first"},
+                ])
                 self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)

@@ -5,7 +5,9 @@ import time
 
 import httpx
 
-from ledger import begin_destination_dispatch, claim_job, commit_released_job, record_destination_reply_lost
+from ledger import (
+    begin_destination_dispatch, claim_job, commit_released_job, record_destination_denial, record_destination_reply_lost,
+)
 
 DB = os.environ["LASTSIGNAL_DB"]
 
@@ -15,12 +17,16 @@ def dispatch_to_destination(job: str) -> None:
         time.sleep(0.02)
     if checkpoint != "ready":
         return
-    with httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=2)) as client:
+    canary = os.environ.get("LASTSIGNAL_DESTINATION_CANARY") == "1"
+    with httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=12 if canary else 2)) as client:
         try:
             reply = client.post(
                 f"{os.environ['LASTSIGNAL_DESTINATION_URL']}/operations/{job}",
                 headers={"Authorization": f"Bearer {os.environ['LASTSIGNAL_DESTINATION_WRITE_TOKEN']}"},
             )
+            if canary and reply.status_code == 403 and reply.json() == {"operation_id": job, "outcome": "promotion_denied"}:
+                record_destination_denial(DB, job)
+                return
             reply.raise_for_status()
         except (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError):
             record_destination_reply_lost(DB, job)

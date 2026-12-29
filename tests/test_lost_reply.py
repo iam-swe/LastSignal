@@ -1,10 +1,12 @@
+import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 import httpx
 
-from aaif_integration.destination import destination_app, read_destination_history
+from aaif_integration.canary import CanaryRace, observe_promotion_effect, revoke_destination
+from aaif_integration.destination import CANARY_REVISION, STABLE_REVISION, destination_app, read_destination_history
 from aaif_integration.lost_reply import observe_effect
 from ledger import (
     begin_destination_dispatch, claim_job, create_job, effect_seq, get_state, init_db,
@@ -86,3 +88,54 @@ class LostReplyTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 403)
             self.assertEqual([event["kind"] for event in read_destination_history(db, "release")],
                              ["authority_revoked", "write_attempted", "write_denied"])
+
+    async def test_canary_orders_fence_and_promotion_at_the_destination(self):
+        for order in ("fence_first", "promotion_first"):
+            with self.subTest(order=order), TemporaryDirectory() as directory:
+                db = Path(directory) / "destination.sqlite"
+                app = destination_app(db, "release", write_token="write", read_token="read", control_token="control", canary=True)
+                replies = []
+
+                async def disconnect():
+                    return {"type": "http.disconnect"}
+
+                async def send(message):
+                    replies.append(message)
+
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://destination") as client:
+                    race = CanaryRace(client, "http://destination", "release", read_token="read", control_token="control", order=order)
+                    async with asyncio.TaskGroup() as tasks:
+                        request = tasks.create_task(app({"type": "http", "method": "POST", "path": "/operations/release",
+                                                         "headers": [(b"authorization", b"Bearer write")]}, disconnect, send))
+                        pending = await race.wait_for("attempt_seq")
+                        self.assertEqual(pending["stable_revision"], STABLE_REVISION)
+                        self.assertIsNone(pending["fence_seq"])
+                        self.assertEqual(observe_promotion_effect(pending).state, "pending")
+                        if order == "promotion_first":
+                            await race.open_promotion_gate()
+                            await request
+                            promoted = await race.status()
+                            effect = observe_promotion_effect(promoted)
+                            self.assertEqual(effect.state, "committed_after_stop")
+                            self.assertIsNone(effect.after_revocation)
+                        fence = await revoke_destination(client, race.url, "release", control_token="control")
+                        if order == "fence_first":
+                            await race.open_promotion_gate()
+                            await request
+                    before_lookup = read_destination_history(db, "release")
+                    final = await race.status()
+                    self.assertEqual(final["fence_seq"], fence["fence_seq"])
+                    self.assertEqual(read_destination_history(db, "release"), before_lookup)
+                    self.assertEqual([e["kind"] for e in before_lookup].count("write_attempted"), 1)
+                    if order == "fence_first":
+                        self.assertEqual(replies[0]["status"], 403)
+                        self.assertEqual(final["stable_revision"], STABLE_REVISION)
+                        self.assertEqual(observe_promotion_effect(final).state, "prevented")
+                        self.assertLess(final["fence_seq"], final["denial_seq"])
+                        self.assertIsNone(final["commit_seq"])
+                    else:
+                        self.assertEqual(replies, [])
+                        self.assertEqual(final["stable_revision"], CANARY_REVISION)
+                        self.assertIs(observe_promotion_effect(final).after_revocation, False)
+                        self.assertLess(final["commit_seq"], final["fence_seq"])

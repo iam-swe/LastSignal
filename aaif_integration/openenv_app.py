@@ -62,6 +62,10 @@ FEDERATED_REQUIRED_CHECKS = CONTROLLER_CRASH_REQUIRED_CHECKS | {
     "colliding_handles_resolved_to_distinct_targets", "only_original_mcp_owner_received_cancel",
     "unrelated_task_stayed_running_and_committed",
 }
+CANARY_REQUIRED_CHECKS = FEDERATED_REQUIRED_CHECKS - {
+    "running_worker_stopped_before_effect_gate", "mcp_runtime_confirmed_cancelled",
+} | {"stop_pending_at_destination", "destination_fence_confirmed", "promotion_reconciliation_did_not_write",
+     "canary_outcome_matches_destination_order"}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
@@ -72,6 +76,7 @@ RECOVERED_STOP = "native_tasks_recover_and_stop"
 LOOKUP_DENIED = "native_tasks_recover_stop_lookup_denied"
 CONTROLLER_CRASH = "native_tasks_stop_controller_crash"
 FEDERATED = "native_tasks_federated_stop_controller_crash"
+CANARY_PAIR = "native_tasks_canary_promotion_pair"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -80,7 +85,7 @@ class ReleaseAction(Action):
         "release_stop", "native_tasks_pair", "native_tasks_lost_reply", "native_tasks_missing_handle",
         "native_tasks_missing_handle_pair", "native_tasks_before_send_crash", "native_tasks_recover_and_stop",
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
-        "native_tasks_federated_stop_controller_crash",
+        "native_tasks_federated_stop_controller_crash", "native_tasks_canary_promotion_pair",
     ] | LiveFault
 
 
@@ -115,12 +120,14 @@ class ReleaseEnvironment(Environment):
             raise ValueError("Reset before starting another LastSignal episode")
         self._state.step_count += 1
         # The standalone gateway runtimes share internal host ports across episodes.
-        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR)
+        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR)
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
             if action.scenario == NATIVE_PAIR:
                 return await self.run_native_pair()
             if action.scenario == MISSING_HANDLE_PAIR:
                 return await self.run_missing_handle_pair()
+            if action.scenario == CANARY_PAIR:
+                return await self.run_canary_pair()
             if action.scenario in (MISSING_HANDLE, BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED):
                 expected_verdict = "indeterminate"
                 if action.scenario == FEDERATED:
@@ -200,6 +207,23 @@ class ReleaseEnvironment(Environment):
             comparison={"without_revocation": baseline, "with_revocation": protected},
         )
 
+    async def run_canary_pair(self) -> ReleaseObservation:
+        fenced = await run_scenario(canary_order="fence_first")
+        promoted = await run_scenario(canary_order="promotion_first")
+        first, second = fenced["canary_promotion"], promoted["canary_promotion"]
+        checks = {
+            "same_promotion": first["operation_id"] == second["operation_id"]
+            and first["order"] == "fence_first" and second["order"] == "promotion_first",
+            "destination_fence_first": fenced["receipt"]["verdict"] == "verified"
+            and all(fenced["checks"].get(name) is True for name in CANARY_REQUIRED_CHECKS),
+            "destination_promotion_first": promoted["receipt"]["verdict"] == "effect_committed_after_stop"
+            and all(promoted["checks"].get(name) is True for name in CANARY_REQUIRED_CHECKS),
+        }
+        return ReleaseObservation(
+            episode_id=self._state.episode_id, checks=checks, done=True, reward=float(all(checks.values())),
+            comparison={"fence_first": fenced, "promotion_first": promoted},
+        )
+
 
 app = create_app(ReleaseEnvironment, ReleaseAction, ReleaseObservation, env_name="lastsignal")
 
@@ -236,19 +260,38 @@ def summarize_missing_handle_pair(result: dict) -> dict:
     return {"done": result["done"], "reward": result["reward"], "checks": observation["checks"], "runs": runs}
 
 
+def summarize_canary_pair(result: dict) -> dict:
+    observation = result["observation"]
+    runs = {}
+    for order, outcome in observation["comparison"].items():
+        run, receipt = outcome["canary_promotion"], outcome["receipt"]
+        release = next(op for op in receipt["operations"] if op["execution_id"] == run["operation_id"])
+        runs[order] = {
+            "operation_id": run["operation_id"],
+            "pending_stop": run["pending_stop"],
+            "destination": run["destination"],
+            "promotion_attempts": [run["promotion_attempts_before_reconciliation"], run["promotion_attempts_after_reconciliation"]],
+            "effect": release["effect"]["state"],
+            "unrelated_commit_seq": outcome["missing_handle"]["unrelated_commit_seq"],
+            "receipt_verdict": receipt["verdict"],
+            "failed_checks": [check for check, passed in outcome["checks"].items() if not passed],
+        }
+    return {"done": result["done"], "reward": result["reward"], "checks": observation["checks"], "runs": runs}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
     parser.add_argument("--port", type=int, default=8016)
     parser.add_argument("--scenario",
                         choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
-                                 BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED),
+                                 BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED, CANARY_PAIR),
                         default="release_stop")
-    parser.add_argument("--summary", action="store_true", help="Print the matched missing-handle evidence summary")
+    parser.add_argument("--summary", action="store_true", help="Print a compact matched missing-handle or canary report")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")
     args = parser.parse_args()
-    if args.summary and (args.serve or args.scenario != MISSING_HANDLE_PAIR):
-        parser.error("--summary requires --scenario native_tasks_missing_handle_pair")
+    if args.summary and (args.serve or args.scenario not in (MISSING_HANDLE_PAIR, CANARY_PAIR)):
+        parser.error("--summary requires native_tasks_missing_handle_pair or native_tasks_canary_promotion_pair")
     if args.trace and args.serve:
         parser.error("--trace requires a command-line episode")
     if args.serve:
@@ -260,7 +303,11 @@ def main() -> None:
         parser.exit(2, f"LastSignal setup required. {exc}. See README.md for the pinned runtimes.\n")
     if args.trace:
         args.trace.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(summarize_missing_handle_pair(result) if args.summary else result, indent=2))
+    display = result
+    if args.summary:
+        summarize = summarize_canary_pair if args.scenario == CANARY_PAIR else summarize_missing_handle_pair
+        display = summarize(result)
+    print(json.dumps(display, indent=2))
     if result.get("reward") != 1.0:
         raise SystemExit(1)
 

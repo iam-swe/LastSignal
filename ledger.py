@@ -658,7 +658,7 @@ def request_native_release_cancel(
             raise ValueError("Unknown native release task")
         execution_id = task["execution_id"]
         job = _release_for_control(conn, execution_id, control_token, True)
-        if job["state"] not in ACTIVE_STATES:
+        if job["state"] not in ACTIVE_STATES and job["state"] != "destination_in_flight":
             return
         if task["cancel_received_seq"] is None:
             _request_cancellation(conn, execution_id)
@@ -666,7 +666,7 @@ def request_native_release_cancel(
             conn.execute(
                 "UPDATE native_release_tasks SET cancel_received_seq = ? WHERE execution_id = ?", (seq, execution_id),
             )
-        if deliver_to_worker:
+        if deliver_to_worker and job["state"] in ACTIVE_STATES:
             _deliver_release_cancellation(conn, execution_id, job)
 
 
@@ -772,13 +772,21 @@ def begin_destination_dispatch(db: str | Path, execution_id: str) -> str:
 
 
 def record_destination_reply_lost(db: str | Path, execution_id: str) -> None:
+    _settle_destination_dispatch(db, execution_id, event="destination_reply_lost", job_state="destination_reply_lost")
+
+
+def record_destination_denial(db: str | Path, execution_id: str) -> None:
+    _settle_destination_dispatch(db, execution_id, event="destination_promotion_denied", job_state="authority_denied")
+
+
+def _settle_destination_dispatch(db: str | Path, execution_id: str, *, event: str, job_state: str) -> None:
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute("SELECT state FROM jobs WHERE execution_id = ?", (execution_id,)).fetchone()
         if job is None or job["state"] != "destination_in_flight":
             raise ValueError("No destination dispatch is in flight")
-        record(conn, execution_id, "destination_reply_lost")
-        _set_release_state(conn, execution_id, job_state="destination_reply_lost", execution_state="failed")
+        record(conn, execution_id, event)
+        _set_release_state(conn, execution_id, job_state=job_state, execution_state="failed")
 
 
 def _can_commit_effect(row: sqlite3.Row) -> bool:
