@@ -42,7 +42,7 @@ class LostReply(Response):
 
 def destination_app(
     db: Path, operation_id: str, *, write_token: str, read_token: str, control_token: str, canary: bool = False,
-    rollback_token: str | None = None,
+    rollback_token: str | None = None, fence_outage: bool = False,
 ) -> Starlette:
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("""
@@ -72,6 +72,7 @@ def destination_app(
                     promotion_seq INTEGER NOT NULL REFERENCES events(seq), commit_seq INTEGER NOT NULL REFERENCES events(seq)
                 )""")
     lookup_available = False
+    fence_available = not fence_outage
     promotion_gate = asyncio.Event()
 
     def authorized(request: Request, token: str | None) -> bool:
@@ -191,8 +192,21 @@ def destination_app(
             return Response(status_code=403)
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if not fence_available:
+                record(conn, "fence_unavailable")
+                return Response(status_code=503)
             seq = fence_seq(conn) or record(conn, "authority_revoked")
         return JSONResponse({"operation_id": operation_id, "fence_seq": seq})
+
+    async def restore_fence(request: Request) -> Response:
+        nonlocal fence_available
+        if not authorized(request, control_token):
+            return Response(status_code=403)
+        if not fence_available:
+            with closing(sqlite3.connect(db)) as conn, conn:
+                record(conn, "fence_restored")
+            fence_available = True
+        return Response(status_code=204)
 
     async def restore_lookup(request: Request) -> Response:
         nonlocal lookup_available
@@ -218,6 +232,8 @@ def destination_app(
     ]
     if canary:
         routes.append(Route("/fault/open-promotion-gate", open_promotion_gate, methods=["POST"]))
+        if fence_outage:
+            routes.append(Route("/fault/restore-fence", restore_fence, methods=["POST"]))
         if rollback_token:
             routes.append(Route("/operations/{operation_id}/rollback", rollback_promotion, methods=["POST"]))
     return Starlette(routes=routes)
@@ -231,5 +247,6 @@ if __name__ == "__main__":
         control_token=os.environ["LASTSIGNAL_DESTINATION_CONTROL_TOKEN"],
         canary=os.environ.get("LASTSIGNAL_DESTINATION_CANARY") == "1",
         rollback_token=os.environ.get("LASTSIGNAL_DESTINATION_ROLLBACK_TOKEN"),
+        fence_outage=os.environ.get("LASTSIGNAL_DESTINATION_FENCE_OUTAGE") == "1",
     )
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ["LASTSIGNAL_DESTINATION_PORT"]), log_level="warning")

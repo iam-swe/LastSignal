@@ -18,6 +18,7 @@ from opensandbox.config import ConnectionConfig
 from aaif_integration.gateway import ReleasePolicy, messages
 from aaif_integration.openenv_app import (
     BEFORE_SEND_REQUIRED_CHECKS, CANARY_REQUIRED_CHECKS, CONTROLLER_CRASH_REQUIRED_CHECKS, FEDERATED_REQUIRED_CHECKS,
+    FENCE_OUTAGE_REQUIRED_CHECKS,
     LOOKUP_DENIED_REQUIRED_CHECKS,
     LOST_REPLY_REQUIRED_CHECKS,
     MISSING_HANDLE_REQUIRED_CHECKS, MISSING_HANDLE_UNREVOKED_CHECKS, NATIVE_REQUIRED_CHECKS, RECOVERED_STOP_REQUIRED_CHECKS,
@@ -301,4 +302,15 @@ class IntegrationAdapterTest(unittest.IsolatedAsyncioTestCase):
             }) as run:
                 result = await run_episode("native_tasks_canary_rollback")
                 run.assert_awaited_once_with(canary_order="promotion_first", rollback=True)
+                self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)
+
+    async def test_canary_outage_reward_requires_independent_cancel_and_fence_recovery(self):
+        for missing in (None, "native_cancel_settled_during_fence_outage", "same_stop_fenced_after_outage",
+                        "receipt_preserves_unfenced_promotion_uncertainty", "only_original_mcp_owner_received_cancel"):
+            with self.subTest(missing=missing), patch("aaif_integration.openenv_app.run_scenario", return_value={
+                "receipt": {"verdict": "verified"}, "missing_handle": {}, "canary_promotion": {},
+                "checks": {name: name != missing for name in FENCE_OUTAGE_REQUIRED_CHECKS},
+            }) as run:
+                result = await run_episode("native_tasks_canary_fence_outage")
+                run.assert_awaited_once_with(canary_order="fence_first", fence_outage=True)
                 self.assertEqual(result["reward"], 1.0 if missing is None else 0.0)

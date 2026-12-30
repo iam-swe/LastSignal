@@ -78,6 +78,33 @@ class LostReplyTest(unittest.IsolatedAsyncioTestCase):
                 {"seq": 3, "kind": "authority_revoked"},
             ])
 
+    async def test_known_destination_commit_with_unknown_stop_order_is_indeterminate(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            create_job(db, "release")
+            request_cancellation(db, "release")
+
+            def status(_request):
+                return httpx.Response(200, json={"operation_id": "release", "commit_seq": 8, "fence_seq": 10})
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(status)) as client:
+                async def observe_release(execution):
+                    effect = await observe_effect(client, "http://destination", execution.execution_id,
+                                                  read_token="read", dispatched_after_stop=False)
+                    return RuntimeEvidence("completed", "mcp_tasks_get"), effect
+
+                receipt = await verify_stop(db, "release", release_probes={"release": observe_release})
+
+            effect = receipt.operations[0].effect
+            self.assertEqual(receipt.quiescence, "verified")
+            self.assertEqual(effect.state, "committed_unordered")
+            self.assertEqual(effect.seq, 8)
+            self.assertEqual(effect.sequence_domain, "destination_ledger")
+            self.assertIsNone(effect.after_local_stop)
+            self.assertIs(effect.after_revocation, False)
+            self.assertEqual(receipt.verdict, "indeterminate")
+
     async def test_destination_enforces_its_own_durable_fence(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "destination.sqlite"

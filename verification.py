@@ -147,6 +147,8 @@ def _observe_release(
     if runtime_state == "blocked":
         return runtime, EffectEvidence("prevented", source, operation.denial_seq, **boundary)
     if runtime_state == "stopped":
+        if operation.destination_dispatched:
+            return runtime, EffectEvidence("unknown", source, reason="Destination evidence required after dispatch", **boundary)
         return runtime, EffectEvidence("not_committed", source, operation.acknowledgement_seq, **boundary)
     if runtime_state == "active":
         return runtime, EffectEvidence("pending", source, **boundary)
@@ -235,7 +237,7 @@ async def verify_stop(
     elif any(operation.effect.state == "committed_after_stop" for operation in operations):
         verdict = "effect_committed_after_stop"
     elif unknown_runtime or any(
-        operation.effect.state == "unknown"
+        operation.effect.state in {"unknown", "committed_unordered"}
         or (operation.effect.state == "pending" and operation.runtime.state in TERMINAL_RUNTIME_STATES)
         for operation in operations
     ):

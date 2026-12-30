@@ -56,6 +56,7 @@ only-include = [
     "benchmark-native-recovered-stop-lookup-denied.json",
     "benchmark-native-stop-controller-crash.json", "benchmark-native-federated-stop-controller-crash.json",
     "benchmark-native-canary-promotion-pair.json", "benchmark-native-canary-rollback.json",
+    "benchmark-native-canary-fence-outage.json",
     "benchmarks", "cancellation.py", "demo.py", "ledger.py",
     "mcp_server.py", "verification.py", "verify_demo.py", "worker.py",
 ]

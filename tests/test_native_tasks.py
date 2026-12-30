@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import closing
 import json
 from pathlib import Path
@@ -10,8 +11,9 @@ from aaif_integration.native_tasks import CAPABILITIES, EXTENSION, PROTOCOL, VER
 from aaif_integration.stop_controller import resume_workflow_stop
 from demo import release_arguments
 from ledger import (
-    accept_workflow_stop, claim_job, commit_released_job, connect, create_authorized_execution, create_execution, effect_seq,
-    get_execution, init_db, mark_controller_cancelled, observations, read_workflow_stop, release_test_gate, revoke_authority,
+    accept_workflow_stop, acknowledge_destination_cancellation, begin_destination_dispatch, claim_job, commit_released_job,
+    connect, create_authorized_execution, create_execution, destination_cancel_delivered, effect_seq, get_execution, init_db,
+    mark_controller_cancelled, observations, read_workflow_stop, release_test_gate, revoke_authority,
 )
 from verification import RuntimeEvidence, verify_stop
 
@@ -231,6 +233,58 @@ class NativeTasksTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(methods.count("tasks/cancel"), 1)
             self.assertEqual([event["kind"] for event in observations(db, "release")].count("job_accepted"), 1)
             self.assertIsNone(effect_seq(db, "release"))
+
+    async def test_stop_settles_native_task_during_fence_outage_and_resumes_without_recancelling(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authority = create_authorized_execution(db)
+            root_id, token = authority.execution.execution_id, authority.control_token
+            cancel_ids = []
+            app = native_release_app(db, deliver_cancel_to_worker=True, cancel_in_flight=True, received_cancels=cancel_ids)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture.local") as http:
+                tasks = NativeTaskClient(http, "/mcp")
+                handle = await tasks.start(release_arguments("release", root_id, authority.grant))
+                self.assertEqual(claim_job(db), "release")
+                release_test_gate(db, "release")
+                self.assertEqual(begin_destination_dispatch(db, "release"), "ready")
+                accepted = accept_workflow_stop(db, root_id, control_token=token)
+                worker_stopped = asyncio.Event()
+
+                async def settle_worker():
+                    async with asyncio.timeout(3):
+                        while not destination_cancel_delivered(db, "release"):
+                            await asyncio.sleep(0.01)
+                        acknowledge_destination_cancellation(db, "release")
+                        worker_stopped.set()
+
+                async def unavailable_fence():
+                    # The control request can remain pending until after cancellation has settled.
+                    await worker_stopped.wait()
+                    request = httpx.Request("POST", "http://destination/fence")
+                    httpx.Response(503, request=request).raise_for_status()
+
+                async def restored_fence():
+                    return {"operation_id": "release", "fence_seq": 1}
+
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(settle_worker())
+                    partial = await resume_workflow_stop(db, root_id, tasks, control_token=token,
+                                                         fence_destination=unavailable_fence, timeout=3)
+                self.assertEqual(partial["destination_fence_error"], {"status_code": 503})
+                self.assertEqual(partial["releases"]["release"]["terminal_status"], "cancelled")
+                self.assertEqual(partial["stop"]["request_seq"], accepted.request_seq)
+                self.assertGreater(partial["stop"]["native_settled_seq"], accepted.revoked_seq)
+                without_destination_probe = await verify_stop(db, "release")
+                self.assertEqual(without_destination_probe.quiescence, "verified")
+                self.assertEqual(without_destination_probe.operations[0].effect.state, "unknown")
+                self.assertEqual(without_destination_probe.verdict, "indeterminate")
+
+                final = await resume_workflow_stop(db, root_id, tasks, control_token=token, fence_destination=restored_fence)
+                self.assertEqual(final["destination_fence"], {"operation_id": "release", "fence_seq": 1})
+                self.assertEqual(final["stop"], partial["stop"])
+                self.assertIsNone(final["releases"]["release"]["cancel_reply"])
+                self.assertEqual(cancel_ids, [handle])
 
     async def test_task_creation_requires_native_capability_and_matching_headers(self):
         with TemporaryDirectory() as directory:

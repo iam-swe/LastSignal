@@ -23,13 +23,14 @@ async def revoke_destination(client: httpx.AsyncClient, url: str, operation_id: 
 
 class CanaryRace:
     def __init__(self, client: httpx.AsyncClient, url: str, operation_id: str, *,
-                 read_token: str, control_token: str, order: PromotionOrder):
+                 read_token: str, control_token: str, order: PromotionOrder, fence_outage: bool = False):
         self.client = client
         self.url = url
         self.operation_id = operation_id
         self.read_token = read_token
         self.control_token = control_token
         self.order = order
+        self.fence_outage = fence_outage
 
     async def status(self) -> dict:
         response = await self.client.get(f"{self.url}/operations/{self.operation_id}",
@@ -48,6 +49,11 @@ class CanaryRace:
 
     async def open_promotion_gate(self) -> None:
         response = await self.client.post(f"{self.url}/fault/open-promotion-gate",
+                                          headers={"Authorization": f"Bearer {self.control_token}"})
+        response.raise_for_status()
+
+    async def restore_fence(self) -> None:
+        response = await self.client.post(f"{self.url}/fault/restore-fence",
                                           headers={"Authorization": f"Bearer {self.control_token}"})
         response.raise_for_status()
 

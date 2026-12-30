@@ -27,28 +27,48 @@ async def resume_workflow_stop(
     stop = read_workflow_stop(db, root_id, control_token=control_token)
     if stop is None:
         raise ValueError("No accepted workflow Stop to resume")
-    releases = {}
-    async with asyncio.timeout(timeout):
-        destination_fence = await fence_destination() if fence_destination else None
-        for execution_id in read_workflow_native_releases(db, stop, control_token=control_token):
-            handle = await native_tasks.lookup(execution_id, control_token=control_token)
-            current = await native_tasks.status(handle, control_token=control_token)
-            initial_status = current["status"]
-            acknowledgement = None
-            if initial_status in ACTIVE_TASK_STATES:
-                acknowledgement = await native_tasks.cancel(handle, control_token=control_token)
-                while current["status"] in ACTIVE_TASK_STATES:
-                    await asyncio.sleep(0.05)
-                    current = await native_tasks.status(handle, control_token=control_token)
-            if current["status"] not in TERMINAL_TASK_STATES:
-                raise RuntimeError("Native task status does not establish settlement")
-            releases[execution_id] = {
-                "task_handle": handle, "status_before_cancel": initial_status,
-                "cancel_reply": acknowledgement, "terminal_status": current["status"],
-            }
-    settled = record_workflow_native_settlement(db, stop, control_token=control_token)
-    return {"stop": asdict(settled), "releases": releases,
-            **({"destination_fence": destination_fence} if destination_fence is not None else {})}
+
+    async def settle_native_tasks() -> dict:
+        releases = {}
+        async with asyncio.timeout(timeout):
+            for execution_id in read_workflow_native_releases(db, stop, control_token=control_token):
+                handle = await native_tasks.lookup(execution_id, control_token=control_token)
+                current = await native_tasks.status(handle, control_token=control_token)
+                initial_status = current["status"]
+                acknowledgement = None
+                if initial_status in ACTIVE_TASK_STATES:
+                    acknowledgement = await native_tasks.cancel(handle, control_token=control_token)
+                    while current["status"] in ACTIVE_TASK_STATES:
+                        await asyncio.sleep(0.05)
+                        current = await native_tasks.status(handle, control_token=control_token)
+                if current["status"] not in TERMINAL_TASK_STATES:
+                    raise RuntimeError("Native task status does not establish settlement")
+                releases[execution_id] = {
+                    "task_handle": handle, "status_before_cancel": initial_status,
+                    "cancel_reply": acknowledgement, "terminal_status": current["status"],
+                }
+        settled = record_workflow_native_settlement(db, stop, control_token=control_token)
+        return {"stop": asdict(settled), "releases": releases}
+
+    if fence_destination is None:
+        return await settle_native_tasks()
+
+    async def attempt_destination_fence() -> dict:
+        try:
+            async with asyncio.timeout(timeout):
+                return {"destination_fence": await fence_destination()}
+        except httpx.HTTPStatusError as exc:
+            return {"destination_fence_error": {"status_code": exc.response.status_code}}
+        except (httpx.RequestError, TimeoutError) as exc:
+            return {"destination_fence_error": {"kind": type(exc).__name__}}
+
+    # Let each control action finish even when its peer fails.
+    native, destination = await asyncio.gather(settle_native_tasks(), attempt_destination_fence(), return_exceptions=True)
+    if isinstance(native, BaseException):
+        raise native
+    if isinstance(destination, BaseException):
+        raise destination
+    return {**native, **destination}
 
 
 async def run(*, accept: bool, pause_after_accept: bool) -> dict:

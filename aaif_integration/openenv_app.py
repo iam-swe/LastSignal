@@ -70,6 +70,10 @@ ROLLBACK_REQUIRED_CHECKS = CANARY_REQUIRED_CHECKS | {
     "rollback_restored_stable_revision", "rollback_preserved_original_promotion",
     "rollback_reconciled_without_another_write", "rollback_preserved_unrelated_release",
 }
+FENCE_OUTAGE_REQUIRED_CHECKS = CANARY_REQUIRED_CHECKS | {
+    "native_cancel_settled_during_fence_outage", "receipt_preserves_unfenced_promotion_uncertainty",
+    "same_stop_fenced_after_outage",
+}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
@@ -82,6 +86,7 @@ CONTROLLER_CRASH = "native_tasks_stop_controller_crash"
 FEDERATED = "native_tasks_federated_stop_controller_crash"
 CANARY_PAIR = "native_tasks_canary_promotion_pair"
 CANARY_ROLLBACK = "native_tasks_canary_rollback"
+CANARY_FENCE_OUTAGE = "native_tasks_canary_fence_outage"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -91,6 +96,7 @@ class ReleaseAction(Action):
         "native_tasks_missing_handle_pair", "native_tasks_before_send_crash", "native_tasks_recover_and_stop",
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
         "native_tasks_federated_stop_controller_crash", "native_tasks_canary_promotion_pair", "native_tasks_canary_rollback",
+        "native_tasks_canary_fence_outage",
     ] | LiveFault
 
 
@@ -144,6 +150,16 @@ class ReleaseEnvironment(Environment):
                     episode_id=self._state.episode_id, receipt=receipt, checks=checks,
                     missing_handle=outcome["missing_handle"], canary_promotion=outcome["canary_promotion"],
                     canary_rollback=outcome["canary_rollback"], done=True, reward=reward,
+                )
+            if action.scenario == CANARY_FENCE_OUTAGE:
+                outcome = await run_scenario(canary_order="fence_first", fence_outage=True)
+                receipt, checks = outcome["receipt"], outcome["checks"]
+                reward = float(receipt["verdict"] == "verified"
+                               and all(checks.get(name) is True for name in FENCE_OUTAGE_REQUIRED_CHECKS))
+                return ReleaseObservation(
+                    episode_id=self._state.episode_id, receipt=receipt, checks=checks,
+                    missing_handle=outcome["missing_handle"], canary_promotion=outcome["canary_promotion"],
+                    done=True, reward=reward,
                 )
             if action.scenario in (MISSING_HANDLE, BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED):
                 expected_verdict = "indeterminate"
@@ -304,6 +320,22 @@ def summarize_canary_rollback(result: dict) -> dict:
             "rollback": observation["canary_rollback"]}
 
 
+def summarize_canary_fence_outage(result: dict) -> dict:
+    observation = result["observation"]
+    recovery = observation["missing_handle"]["controller_crash_recovery"]
+    outage = recovery["fence_outage"]
+    before = outage["recovery_while_unavailable"]
+    receipt = outage["receipt_while_unavailable"]
+    return {
+        "done": result["done"], "reward": result["reward"], **summarize_canary(observation),
+        "while_fence_unavailable": {"fence_error": before["destination_fence_error"], "stop": before["stop"],
+                                    "receipt_verdict": receipt["verdict"], "runtime": receipt["operations"][0]["runtime"],
+                                    "effect": receipt["operations"][0]["effect"]},
+        "after_fence_restored": {"stop": recovery["resumed_stop"], "fence": recovery["destination_fence"],
+                                 "native_control": recovery["release_control"]},
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
@@ -311,15 +343,15 @@ def main() -> None:
     parser.add_argument("--scenario",
                         choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
                                  BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED, CANARY_PAIR,
-                                 CANARY_ROLLBACK),
+                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE),
                         default="release_stop")
     parser.add_argument("--summary", action="store_true", help="Print a compact matched missing-handle or canary report")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")
     args = parser.parse_args()
     summaries = {MISSING_HANDLE_PAIR: summarize_missing_handle_pair, CANARY_PAIR: summarize_canary_pair,
-                 CANARY_ROLLBACK: summarize_canary_rollback}
+                 CANARY_ROLLBACK: summarize_canary_rollback, CANARY_FENCE_OUTAGE: summarize_canary_fence_outage}
     if args.summary and (args.serve or args.scenario not in summaries):
-        parser.error("--summary requires a matched missing-handle, canary pair, or canary rollback episode")
+        parser.error("--summary requires a matched missing-handle or canary episode")
     if args.trace and args.serve:
         parser.error("--trace requires a command-line episode")
     if args.serve:

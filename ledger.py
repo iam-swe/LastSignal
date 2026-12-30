@@ -57,6 +57,7 @@ class OperationSnapshot:
     effect_seq: int | None
     commit_event_seq: int | None
     denial_seq: int | None
+    destination_dispatched: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,7 +431,9 @@ def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
                       AND kind = 'effect_committed') AS commit_event_seq,
                    (SELECT MAX(seq) FROM events
                     WHERE execution_id = executions.execution_id
-                      AND kind = 'effect_denied') AS denial_seq
+                      AND kind = 'effect_denied') AS denial_seq,
+                   EXISTS(SELECT 1 FROM events WHERE execution_id = executions.execution_id
+                          AND kind = 'destination_dispatch_started') AS destination_dispatched
             FROM subtree JOIN executions USING (execution_id)
             LEFT JOIN jobs USING (execution_id)
             LEFT JOIN effects USING (execution_id)
@@ -472,6 +475,7 @@ def read_stop_snapshot(db: str | Path, execution_id: str) -> StopSnapshot:
             effect_seq=row["effect_seq"],
             commit_event_seq=row["commit_event_seq"],
             denial_seq=row["denial_seq"],
+            destination_dispatched=bool(row["destination_dispatched"]),
         )
         for row in rows
     ]
@@ -643,6 +647,7 @@ def lookup_native_release_handle(db: str | Path, execution_id: str, *, control_t
 
 def request_native_release_cancel(
     db: str | Path, task_id: str, *, control_token: str | None, deliver_to_worker: bool = False,
+    cancel_in_flight: bool = False,
 ) -> None:
     """Accept an MCP cancellation request and optionally deliver it to the worker."""
     with closing(connect(db)) as conn, conn:
@@ -666,7 +671,7 @@ def request_native_release_cancel(
             conn.execute(
                 "UPDATE native_release_tasks SET cancel_received_seq = ? WHERE execution_id = ?", (seq, execution_id),
             )
-        if deliver_to_worker and job["state"] in ACTIVE_STATES:
+        if deliver_to_worker and (job["state"] in ACTIVE_STATES or cancel_in_flight):
             _deliver_release_cancellation(conn, execution_id, job)
 
 
@@ -769,6 +774,28 @@ def begin_destination_dispatch(db: str | Path, execution_id: str) -> str:
             _set_release_state(conn, execution_id, job_state="destination_in_flight", execution_state="running")
             record(conn, execution_id, "destination_dispatch_started")
         return checkpoint
+
+
+def _destination_cancel_delivered(conn: sqlite3.Connection, execution_id: str) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM jobs JOIN cancellation_requests USING (execution_id)
+           WHERE execution_id = ? AND jobs.state = 'destination_in_flight' AND release_delivery_seq IS NOT NULL""",
+        (execution_id,),
+    ).fetchone() is not None
+
+
+def destination_cancel_delivered(db: str | Path, execution_id: str) -> bool:
+    with closing(connect(db)) as conn:
+        return _destination_cancel_delivered(conn, execution_id)
+
+
+def acknowledge_destination_cancellation(db: str | Path, execution_id: str) -> None:
+    """Record that the worker stopped waiting for a possibly accepted destination request."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not _destination_cancel_delivered(conn, execution_id):
+            raise ValueError("No delivered cancellation for an in-flight destination request")
+        _acknowledge_release_cancellation(conn, execution_id)
 
 
 def record_destination_reply_lost(db: str | Path, execution_id: str) -> None:

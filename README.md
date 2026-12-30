@@ -532,6 +532,30 @@ release commits in both runs. The compact summary shows the pending snapshot
 and both outcomes. The full trace keeps controller and destination sequence
 numbers in their own domains. [Recorded canary pair](benchmark-native-canary-promotion-pair.json)
 
+#### Resume the same Stop through a destination fence outage
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_canary_fence_outage --summary --trace canary-fence-outage.json
+```
+
+This episode exercises all ten AAIF projects. One promotion request is already
+waiting at the destination when the Stop controller crashes. The destination's
+fence endpoint returns HTTP 503 while agentgateway and both MCP owners remain
+reachable. The replacement controller attempts both actions independently.
+It cancels the target task through its owner, and a fresh MCP status confirms
+`cancelled`. The worker has stopped waiting for its HTTP reply. The original
+promotion is still pending at the destination, so the release receipt is
+`indeterminate` even though its runtime has settled.
+
+After the fence endpoint comes back, a fresh controller resumes the same
+durable Stop. It applies the destination fence and reads the already terminal
+MCP task without another cancel. The original request then reaches the
+destination's write check and is denied. The final receipt is `verified`,
+`v1` stays stable, the promotion attempt count stays `1 → 1`, and the unrelated
+MCP owner receives zero cancels and commits its own release.
+[Recorded destination fence outage](benchmark-native-canary-fence-outage.json)
+
 #### Restore the previous stable revision after a late promotion
 
 ```bash
@@ -588,10 +612,10 @@ Stop before dispatch, which is the evidence for `after_local_stop` in that case.
 
 | Verdict | Required evidence |
 | --- | --- |
-| `verified` | Every registered operation in scope has terminal runtime evidence, each direct effect is accounted for, and none was observed to commit after the applicable Stop boundary. |
+| `verified` | Every registered operation in scope has terminal runtime evidence, each direct effect is accounted for, and every observed commit is known to precede the applicable Stop boundary. |
 | `partially_cancelled` / `cancellation_pending` | Runtime evidence shows work still active. Partial cancellation also has settled work. |
 | `effect_committed_after_stop` | The effect record and its commit event establish a commit after the Stop boundary. |
-| `indeterminate` | A required status or effect source is missing, unreachable, or inconsistent, or a finished task still has a pending destination effect. |
+| `indeterminate` | Required evidence is missing or inconsistent, a finished task has a pending destination effect, or a known commit cannot be ordered relative to Stop. |
 | `not_requested` | The ledger contains no applicable local Stop, cancellation request, or revocation. |
 
 The receipt reports runtime quiescence and effect evidence separately. It

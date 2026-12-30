@@ -107,7 +107,7 @@ def _lookup_task(db: Path, args: dict | None, control_token: str | None) -> dict
 
 def _dispatch(
     db: Path, method: str, params: dict, control_token: str | None, *, opaque_task_for: str | None,
-    deliver_cancel_to_worker: bool, task_handles: Mapping[str, str],
+    deliver_cancel_to_worker: bool, cancel_in_flight: bool, task_handles: Mapping[str, str],
 ) -> dict:
     meta = params.get("_meta")
     if not isinstance(meta, dict) or meta.get(VERSION) != PROTOCOL:
@@ -146,7 +146,8 @@ def _dispatch(
         raise TaskProtocolError(-32602, "Missing MCP task ID")
     try:
         if method == "tasks/cancel":
-            request_native_release_cancel(db, task_id, control_token=control_token, deliver_to_worker=deliver_cancel_to_worker)
+            request_native_release_cancel(db, task_id, control_token=control_token,
+                                          deliver_to_worker=deliver_cancel_to_worker, cancel_in_flight=cancel_in_flight)
             return {}
         task = read_native_release_task(db, task_id, control_token=control_token)
     except (AuthorityDenied, ValueError):
@@ -162,7 +163,7 @@ def _dispatch(
 
 def native_release_app(
     db: Path, *, drop_creation_reply_for: str | None = None, deliver_cancel_to_worker: bool = False,
-    task_handles: Mapping[str, str] | None = None, received_cancels: list[str] | None = None,
+    cancel_in_flight: bool = False, task_handles: Mapping[str, str] | None = None, received_cancels: list[str] | None = None,
 ) -> Starlette:
     fixture_handles = dict(task_handles or {})
 
@@ -195,7 +196,7 @@ def native_release_app(
                 raise TaskProtocolError(-32020, "MCP routing header mismatch")
             result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"),
                                opaque_task_for=drop_creation_reply_for, deliver_cancel_to_worker=deliver_cancel_to_worker,
-                               task_handles=fixture_handles)
+                               cancel_in_flight=cancel_in_flight, task_handles=fixture_handles)
             if (drop_creation_reply_for is not None and result.get("resultType") == "task"
                     and params["arguments"]["execution_id"] == drop_creation_reply_for):
                 return LostReply()

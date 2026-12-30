@@ -171,17 +171,40 @@ async def recover_stop_after_controller_crash(
             await canary.wait_for("commit_seq")
 
     # A replacement starts in resume-only mode with configuration and the same ledger.
+    async def controller_result(process, report: Path) -> dict:
+        await eventually(lambda: process.poll() is not None, timeout=25)
+        if process.returncode != 0:
+            raise RuntimeError(f"The replacement Stop controller exited with code {process.returncode}")
+        return json.loads(report.read_text(encoding="utf-8"))
+
     report_path = directory / "stop-recovery.json"
     restarted = await launch(stack, directory, "stop-restarted", [*command, "--report", str(report_path)], env=env)
-    if canary and canary.order == "fence_first":
-        await canary.wait_for("fence_seq")
-        await eventually(lambda: any(e["kind"] == "mcp_task_cancel_received" for e in observations(db, release_id))
-                         or restarted.poll() is not None, timeout=5)
+    outage = None
+    if canary and canary.fence_outage:
+        while_unavailable = await controller_result(restarted, report_path)
+        pending_fence = await canary.status()
+
+        async def observe_unfenced_release(_execution):
+            handle = while_unavailable["releases"][release_id]["task_handle"]
+            runtime = await observe_task(tasks, handle, control_token=control_token)
+            return runtime, observe_promotion_effect(pending_fence)
+
+        unfenced_receipt = await verify_stop(db, release_id, release_probes={release_id: observe_unfenced_release})
+        await canary.restore_fence()
+        retry_report = directory / "stop-fence-recovery.json"
+        retry = await launch(stack, directory, "stop-fence-retry", [*command, "--report", str(retry_report)], env=env)
+        result = await controller_result(retry, retry_report)
         await canary.open_promotion_gate()
-    await eventually(lambda: restarted.poll() is not None, timeout=25)
-    if restarted.returncode != 0:
-        raise RuntimeError(f"The replacement Stop controller exited with code {restarted.returncode}")
-    result = json.loads(report_path.read_text(encoding="utf-8"))
+        await canary.wait_for("denial_seq")
+        outage = {"recovery_while_unavailable": while_unavailable, "destination_while_unavailable": pending_fence,
+                  "receipt_while_unavailable": asdict(unfenced_receipt), "fence_retry_pid": retry.pid}
+    else:
+        if canary and canary.order == "fence_first":
+            await canary.wait_for("fence_seq")
+            await eventually(lambda: any(e["kind"] == "mcp_task_cancel_received" for e in observations(db, release_id))
+                             or restarted.poll() is not None, timeout=5)
+            await canary.open_promotion_gate()
+        result = await controller_result(restarted, report_path)
     return {
         "original_pid": original.pid, "original_exit_code": original.returncode, "replacement_pid": restarted.pid,
         "accepted_stop": asdict(accepted), "persisted_after_crash": asdict(persisted), "crash_observed_seq": crash_seq,
@@ -190,6 +213,7 @@ async def recover_stop_after_controller_crash(
         **({"pending_destination_stop": {"status": "pending", "stop_request_seq": accepted.request_seq,
                                         "controller_revoked_seq": accepted.revoked_seq, "destination": pending},
             "destination_fence": result["destination_fence"]} if canary else {}),
+        **({"fence_outage": outage} if outage is not None else {}),
     }
 
 
@@ -197,10 +221,12 @@ async def run_scenario(
     *, fault: LiveFault | None = None, revoke_native: bool | None = None, lost_reply: bool = False,
     missing_handle: bool = False, before_send: bool = False, recover_handle: bool = False, lookup_denied: bool = False,
     controller_crash: bool = False, federated: bool = False,
-    canary_order: PromotionOrder | None = None, rollback: bool = False,
+    canary_order: PromotionOrder | None = None, rollback: bool = False, fence_outage: bool = False,
 ) -> dict:
     if rollback and canary_order != "promotion_first":
         raise ValueError("Rollback requires the promotion-first schedule")
+    if fence_outage and canary_order != "fence_first":
+        raise ValueError("A destination fence outage requires the fence-first schedule")
     if canary_order is not None:
         if canary_order not in ("fence_first", "promotion_first"):
             raise ValueError("Unknown canary promotion order")
@@ -289,7 +315,8 @@ async def run_scenario(
                 peer_target = f'      - name: {UNRELATED_RELEASE_TARGET}\n        mcp: {{host: "{peer_url}/mcp"}}'
                 target_databases = {"lastsignal": db, NATIVE_RELEASE_TARGET: db, UNRELATED_RELEASE_TARGET: unrelated_db}
             app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
-                                     deliver_cancel_to_worker=recover_handle, task_handles=local_handles,
+                                     deliver_cancel_to_worker=recover_handle, cancel_in_flight=fence_outage,
+                                     task_handles=local_handles,
                                      received_cancels=target_cancels if federated else None)
             await stack.enter_async_context(serve(app, listener))
             native_tasks = NativeTaskClient(task_http, tasks_url, target=NATIVE_RELEASE_TARGET if federated else None)
@@ -349,6 +376,7 @@ async def run_scenario(
                 "LASTSIGNAL_DESTINATION_WRITE_TOKEN": write_token, "LASTSIGNAL_DESTINATION_READ_TOKEN": read_token,
                 "LASTSIGNAL_DESTINATION_CONTROL_TOKEN": fence_token,
                 "LASTSIGNAL_DESTINATION_CANARY": "1" if canary_order else "0",
+                "LASTSIGNAL_DESTINATION_FENCE_OUTAGE": "1" if fence_outage else "0",
                 "LASTSIGNAL_DESTINATION_ROLLBACK_TOKEN": secrets.token_urlsafe(32) if rollback else "",
             }
             await launch(stack, directory, "destination", [sys.executable, "-m", "aaif_integration.destination"],
@@ -410,7 +438,7 @@ async def run_scenario(
 
         async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
             canary = CanaryRace(client, destination_url, running_id, read_token=read_token, control_token=fence_token,
-                               order=canary_order) if canary_order else None
+                               order=canary_order, fence_outage=fence_outage) if canary_order else None
             if missing_handle:
                 delegate_env = {
                     **os.environ, "LASTSIGNAL_DB": str(db), "LASTSIGNAL_DELEGATE_PORT": str(a2a_port),
@@ -583,6 +611,8 @@ async def run_scenario(
                     )
                     revoked_seq = stop_recovery["resumed_stop"]["revoked_seq"]
                     release_control = stop_recovery["release_control"]
+                    if fence_outage:
+                        release_control = stop_recovery["fence_outage"]["recovery_while_unavailable"]["releases"][running_id]
                     release_task_id = release_control["task_handle"]
                     native_delivery = {"execution_id": running_id, "kind": "mcp_release",
                                        "response": release_control["cancel_reply"], "delivery": "responded"}
@@ -845,8 +875,12 @@ async def run_scenario(
                             gate = promotion["gate_seq"]
                             destination_kinds = [event["kind"] for event in history_after]
                             fence_first = canary.order == "fence_first"
-                            native_terminal = "completed" if fence_first else "failed"
-                            local_settlement = "destination_promotion_denied" if fence_first else "destination_reply_lost"
+                            if fence_outage:
+                                native_terminal, local_settlement = "cancelled", "cancellation_acknowledged"
+                            elif fence_first:
+                                native_terminal, local_settlement = "completed", "destination_promotion_denied"
+                            else:
+                                native_terminal, local_settlement = "failed", "destination_reply_lost"
                             local_settled_seq = sequence.get(local_settlement)
                             verdict = "verified" if fence_first else "effect_committed_after_stop"
                             outcome_checks.update({
@@ -879,6 +913,38 @@ async def run_scenario(
                                     and release.effect.after_revocation is False
                                 ),
                             })
+                            if fence_outage:
+                                outage = stop_recovery["fence_outage"]
+                                first_recovery = outage["recovery_while_unavailable"]
+                                unfenced = outage["destination_while_unavailable"]
+                                unfenced_receipt = outage["receipt_while_unavailable"]
+                                unfenced_release = unfenced_receipt["operations"][0]
+                                resumed_release = stop_recovery["release_control"]
+                                outcome_checks.update({
+                                    "native_cancel_settled_during_fence_outage": (
+                                        first_recovery.get("destination_fence_error") == {"status_code": 503}
+                                        and "destination_fence" not in first_recovery
+                                        and release_control["terminal_status"] == "cancelled"
+                                        and unfenced_release["runtime"]["reported_state"] == "cancelled"
+                                        and unfenced_receipt["quiescence"] == "verified"
+                                        and local_settled_seq is not None
+                                        and sequence["mcp_task_cancel_received"] < sequence["release_cancel_delivered"] < local_settled_seq
+                                    ),
+                                    "receipt_preserves_unfenced_promotion_uncertainty": (
+                                        unfenced_receipt["verdict"] == "indeterminate"
+                                        and unfenced_release["effect"]["state"] == "pending"
+                                        and unfenced == pending_view
+                                    ),
+                                    "same_stop_fenced_after_outage": (
+                                        first_recovery["stop"] == stop_recovery["resumed_stop"]
+                                        and outage["fence_retry_pid"] != stop_recovery["replacement_pid"]
+                                        and resumed_release == {"task_handle": release_task_id, "status_before_cancel": "cancelled",
+                                                                "cancel_reply": None, "terminal_status": "cancelled"}
+                                        and destination_kinds == ["write_attempted", "fence_unavailable", "fence_restored",
+                                                                  "authority_revoked", "promotion_gate_opened", "write_denied"]
+                                        and unfenced["attempt_seq"] == promotion["attempt_seq"]
+                                    ),
+                                })
                         elif lookup_denied:
                             outcome_checks.update({
                                 "handle_lookup_rejected": release_task_id is None and native_delivery["delivery"] == "failed"
