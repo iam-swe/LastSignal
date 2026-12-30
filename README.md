@@ -120,16 +120,17 @@ errors and failed live episode checks produce a nonzero exit.
 
 ### Expanded Stop Receipt v2 benchmark
 
-Run ten repetitions with each of the first two shuffle seeds and five with the
-third seed to cover 1,600 scripted trials and 100 no-Stop controls. Each seed
-runs the same 16 schedules in all four modes in a different order. Run the
-matched canary and rollback episodes separately to exercise the live AAIF stack.
+On revision `803098f`, four fixed shuffle seeds produced 1,984 scripted trials
+and 124 no-Stop controls. Each seed runs the same 16 schedules in all four modes
+in a different order, for 31 repetitions per schedule and mode in total.
 
 ```bash
 mkdir -p benchmark-results
-uv run --locked --extra aaif lastsignal-benchmark --repetitions 10 --seed 7 --output benchmark-results/receipt-v2-seed-7.json
-uv run --locked --extra aaif lastsignal-benchmark --repetitions 10 --seed 23 --output benchmark-results/receipt-v2-seed-23.json
-uv run --locked --extra aaif lastsignal-benchmark --repetitions 5 --seed 41 --output benchmark-results/receipt-v2-seed-41.json
+output_dir=$(mktemp -d benchmark-results/receipt-v2.XXXXXX)
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 10 --seed 7 --output "$output_dir/seed-7.json"
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 10 --seed 23 --output "$output_dir/seed-23.json"
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 5 --seed 41 --output "$output_dir/seed-41.json"
+uv run --locked --extra aaif lastsignal-benchmark --repetitions 6 --seed 73 --output "$output_dir/seed-73.json"
 ```
 
 Count false confirmations among affirmative reports (`stopped` for the
@@ -138,21 +139,33 @@ those reports against local Stop and counts commits after durable revocation
 separately. In `T08-race`, a known commit between those boundaries must be
 reported as `effect_committed_after_stop`.
 
-All three recorded batches completed with zero trial errors.
+All four recorded batches completed with zero trial errors.
 
 | Mode | False confirmations / affirmative reports | Effects after local Stop | Effects after revocation |
 | --- | ---: | ---: | ---: |
-| Controller only | 277/400 | 152 | — |
-| Cooperative cancellation | 53/250 | 128 | — |
-| Cooperative plus fencing | 53/250 | 3 | 0 |
-| Fencing plus evidence verification | 0/346 | 4 | 0 |
+| Controller only | 341/496 | 186 | — |
+| Cooperative cancellation | 62/310 | 155 | — |
+| Cooperative plus fencing | 62/310 | 0 | 0 |
+| Fencing plus evidence verification | 0/434 | 0 | 0 |
 
-The verified mode ran 400 trials and issued 346 `verified` receipts,
-25 `partially_cancelled`, 25 `indeterminate`, and four
-`effect_committed_after_stop`. Each of the four late commits preceded
-revocation. All 25 unrelated releases committed in each mode. The counts
-describe these scripted schedules. The contended SQLite schedule can pick a
-different transaction order on another run.
+The verified mode ran 496 trials and issued 434 `verified` receipts,
+31 `partially_cancelled`, and 31 `indeterminate`. All 31 unrelated releases
+committed in each mode. The fence won the contended SQLite race in every fenced
+trial in these batches. The separate matched canary episode forces both orderings
+and checks the receipt against the destination ledger.
+
+#### Live AAIF reruns
+
+On the same revision and local Docker host, run the
+[matched canary pair](#race-a-canary-promotion-against-independent-destination-revocation),
+[rollback](#restore-the-previous-stable-revision-after-a-late-promotion), and
+[destination fence outage](#resume-the-same-stop-through-a-destination-fence-outage)
+commands twice each. The matched command runs both promotion orderings, so six
+commands produced eight live runs across all ten AAIF projects. All eight
+passed. Fence-first prevented the promotion, promotion-first recorded the late
+commit, rollback restored `v1` once despite the lost reply, and the outage kept
+the receipt `indeterminate` until the same Stop finished fencing the destination.
+Each run sent one promotion request, and its unrelated release committed.
 
 ## Phase 6: AAIF integration episode
 
