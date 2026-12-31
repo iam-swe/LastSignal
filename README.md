@@ -455,6 +455,29 @@ unrelated release through the same agentgateway route. OpenEnv applies the
 same checks to both orderings, including one dispatch, zero target writes,
 and a commit from the unrelated release.
 
+#### Restart the MCP owner during the admission race
+
+With the same TypeScript and AAIF setup, run:
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_owner_restart_pair --summary --trace mcp-owner-restart-pair.json
+```
+
+In Stop-first, the test proxy buffers the original call outside the owner.
+After the owner records Stop, the harness kills it and launches a replacement
+against the same SQLite database. The replacement reads the same Stop record
+before the proxy forwards the buffered request once. The replacement rejects
+the original call before creating a task.
+
+In call-first, the original owner durably accepts the task and holds its
+creation reply. The harness kills that owner and launches a replacement,
+which returns the original task handle for native cancellation. Both runs
+check for a different process, one dispatch, zero target writes, and an
+unrelated release that still commits.
+
+[Side-by-side evidence for the three matched runs](benchmark-admission-stop-evidence.md)
+
 #### Stop the running release after recovering the lost handle
 
 Use the same [pinned live setup](#run-the-episode). Both runs exercise all ten

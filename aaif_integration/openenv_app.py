@@ -100,6 +100,8 @@ CANARY_ROLLBACK = "native_tasks_canary_rollback"
 CANARY_FENCE_OUTAGE = "native_tasks_canary_fence_outage"
 ADMISSION_PAIR = "native_tasks_admission_stop_pair"
 TYPESCRIPT_ADMISSION_PAIR = "native_tasks_typescript_admission_stop_pair"
+OWNER_RESTART_PAIR = "native_tasks_owner_restart_pair"
+ADMISSION_SCENARIOS = (ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR, OWNER_RESTART_PAIR)
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -110,6 +112,7 @@ class ReleaseAction(Action):
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
         "native_tasks_federated_stop_controller_crash", "native_tasks_canary_promotion_pair", "native_tasks_canary_rollback",
         "native_tasks_canary_fence_outage", "native_tasks_admission_stop_pair", "native_tasks_typescript_admission_stop_pair",
+        "native_tasks_owner_restart_pair",
     ] | LiveFault
 
 
@@ -146,7 +149,7 @@ class ReleaseEnvironment(Environment):
             raise ValueError("Reset before starting another LastSignal episode")
         self._state.step_count += 1
         # The standalone gateway runtimes share internal host ports across episodes.
-        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR, ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR)
+        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR, *ADMISSION_SCENARIOS)
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
             if action.scenario == NATIVE_PAIR:
                 return await self.run_native_pair()
@@ -154,8 +157,10 @@ class ReleaseEnvironment(Environment):
                 return await self.run_missing_handle_pair()
             if action.scenario == CANARY_PAIR:
                 return await self.run_canary_pair()
-            if action.scenario in (ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR):
-                return await self.run_admission_pair(typescript_owner=action.scenario == TYPESCRIPT_ADMISSION_PAIR)
+            if action.scenario in ADMISSION_SCENARIOS:
+                return await self.run_admission_pair(
+                    typescript_owner=action.scenario != ADMISSION_PAIR, owner_restart=action.scenario == OWNER_RESTART_PAIR,
+                )
             if action.scenario == CANARY_ROLLBACK:
                 outcome = await run_scenario(canary_order="promotion_first", rollback=True)
                 receipt, checks = outcome["receipt"], outcome["checks"]
@@ -272,18 +277,19 @@ class ReleaseEnvironment(Environment):
             comparison={"fence_first": fenced, "promotion_first": promoted},
         )
 
-    async def run_admission_pair(self, *, typescript_owner: bool = False) -> ReleaseObservation:
-        stopped = await run_scenario(admission_order="stop_first", typescript_owner=typescript_owner)
-        accepted = await run_scenario(admission_order="call_first", typescript_owner=typescript_owner)
+    async def run_admission_pair(self, *, typescript_owner: bool = False, owner_restart: bool = False) -> ReleaseObservation:
+        stopped = await run_scenario(admission_order="stop_first", typescript_owner=typescript_owner, owner_restart=owner_restart)
+        accepted = await run_scenario(admission_order="call_first", typescript_owner=typescript_owner, owner_restart=owner_restart)
         first = stopped["missing_handle"]["admission_stop"]
         second = accepted["missing_handle"]["admission_stop"]
+        restart_checks = {"owner_restarted_during_original_call"} if owner_restart else set()
         checks = {
             "same_operation": first["execution_id"] == second["execution_id"]
             and first["order"] == "stop_first" and second["order"] == "call_first",
             "stop_first": stopped["receipt"]["verdict"] == "verified"
-            and all(stopped["checks"].get(name) is True for name in ADMISSION_STOP_FIRST_CHECKS),
+            and all(stopped["checks"].get(name) is True for name in ADMISSION_STOP_FIRST_CHECKS | restart_checks),
             "call_first": accepted["receipt"]["verdict"] == "verified"
-            and all(accepted["checks"].get(name) is True for name in ADMISSION_CALL_FIRST_CHECKS),
+            and all(accepted["checks"].get(name) is True for name in ADMISSION_CALL_FIRST_CHECKS | restart_checks),
         }
         return ReleaseObservation(
             episode_id=self._state.episode_id, checks=checks, done=True, reward=float(all(checks.values())),
@@ -376,6 +382,7 @@ def summarize_admission_pair(result: dict) -> dict:
         run = outcome["missing_handle"]
         runs[order] = {
             "admission_stop": run["admission_stop"],
+            **({"owner_restart": run["owner_restart"]} if "owner_restart" in run else {}),
             "submission_attempts": [run["submission_attempts_before_restart"], run["submission_attempts_after_restart"]],
             "accepted_submissions": run["accepted_submissions"],
             "native_cancels": run["task_cancel_deliveries"],
@@ -395,14 +402,14 @@ def main() -> None:
     parser.add_argument("--scenario",
                         choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
                                  BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED, CANARY_PAIR,
-                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE, ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR),
+                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE, *ADMISSION_SCENARIOS),
                         default="release_stop")
     parser.add_argument("--summary", action="store_true", help="Print a compact report for a supported episode")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")
     args = parser.parse_args()
     summaries = {MISSING_HANDLE_PAIR: summarize_missing_handle_pair, CANARY_PAIR: summarize_canary_pair,
                  CANARY_ROLLBACK: summarize_canary_rollback, CANARY_FENCE_OUTAGE: summarize_canary_fence_outage,
-                 ADMISSION_PAIR: summarize_admission_pair, TYPESCRIPT_ADMISSION_PAIR: summarize_admission_pair}
+                 **dict.fromkeys(ADMISSION_SCENARIOS, summarize_admission_pair)}
     if args.summary and (args.serve or args.scenario not in summaries):
         parser.error("--summary requires a supported command-line episode")
     if args.trace and args.serve:

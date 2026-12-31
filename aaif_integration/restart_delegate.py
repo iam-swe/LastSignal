@@ -41,13 +41,14 @@ def sandbox_handle(db: Path, execution_id: str) -> str:
 class RestartableReleaseAgent(SandboxTestAgent):
     def __init__(self, db: Path, agent_id: str, sandbox_id: str, connection: ConnectionConfig, *,
                  operation_id: str, mcp_url: str, grant: ExecutionGrant, pause_before_send: bool = False,
-                 mcp_target: str | None = None):
+                 mcp_target: str | None = None, mcp_read_timeout: float = 3):
         super().__init__(db, agent_id, sandbox_id, connection, submit_release=self.dispatch_release)
         self.operation_id = operation_id
         self.mcp_url = mcp_url
         self.mcp_target = mcp_target
         self.grant = grant
         self.pause_before_send = pause_before_send
+        self.mcp_read_timeout = mcp_read_timeout
         with closing(connect(db)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS delegated_dispatches (
@@ -92,7 +93,7 @@ class RestartableReleaseAgent(SandboxTestAgent):
         if self.pause_before_send:
             # The harness kills this process after it observes the committed intent.
             await asyncio.Event().wait()
-        async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(10, read=3)) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(10, read=self.mcp_read_timeout)) as client:
             mcp = NativeTaskClient(client, self.mcp_url, target=self.mcp_target)
             await mcp.discover()
             try:
@@ -134,6 +135,7 @@ def main() -> None:
         grant=ExecutionGrant(int(env["LASTSIGNAL_DELEGATE_EPOCH"]), env["LASTSIGNAL_DELEGATE_GRANT"]),
         pause_before_send=env.get("LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND") == "1",
         mcp_target=env.get("LASTSIGNAL_DELEGATE_MCP_TARGET") or None,
+        mcp_read_timeout=float(env.get("LASTSIGNAL_DELEGATE_MCP_READ_TIMEOUT", "3")),
     )
 
     @asynccontextmanager

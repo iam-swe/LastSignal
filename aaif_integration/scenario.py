@@ -40,6 +40,7 @@ from aaif_integration.gateway import start_policy
 from aaif_integration.lost_reply import observe_effect, observe_task
 from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
 from aaif_integration.native_tasks import EXTENSION, PROTOCOL, NativeTaskClient, native_release_app
+from aaif_integration.owner_restart import OwnerRestartProxy
 from aaif_integration.prerequisites import TOOLS, SetupError, executable, sandbox_environment
 from aaif_integration.restart_delegate import RECOVERY_ARTIFACT, read_intent, read_task_in_state, sandbox_handle
 
@@ -225,7 +226,10 @@ async def run_scenario(
     canary_order: PromotionOrder | None = None, rollback: bool = False, fence_outage: bool = False,
     admission_order: Literal["stop_first", "call_first"] | None = None,
     typescript_owner: bool = False,
+    owner_restart: bool = False,
 ) -> dict:
+    if owner_restart and not typescript_owner:
+        raise ValueError("The owner-restart fixture requires the TypeScript owner")
     if typescript_owner and admission_order is None:
         raise ValueError("The TypeScript owner is available for the admission race")
     stop_first = admission_order == "stop_first"
@@ -312,6 +316,7 @@ async def run_scenario(
         release_task_id = None
         target_databases = None
         owner_stop = None
+        owner_restart_evidence = None
         admission_arrived = asyncio.Event()
         release_admission = asyncio.Event()
         typescript_gate = directory / "typescript-admission.open"
@@ -351,16 +356,32 @@ async def run_scenario(
                 target_databases = {"lastsignal": db, NATIVE_RELEASE_TARGET: db, UNRELATED_RELEASE_TARGET: unrelated_db}
             if typescript_owner:
                 typescript_cancel_log.write_text("", encoding="utf-8")
-                await launch(stack, directory, "typescript-mcp", [node, str(sdk / "server.mts")], port=native_port, env={
-                    **os.environ,
-                    "LASTSIGNAL_DB": str(db),
-                    "LASTSIGNAL_TYPESCRIPT_PORT": str(native_port),
-                    "LASTSIGNAL_TYPESCRIPT_OPERATION": running_id,
-                    "LASTSIGNAL_TYPESCRIPT_TASK_ID": shared_handle,
-                    "LASTSIGNAL_TYPESCRIPT_ADMISSION_GATE": str(typescript_gate) if stop_first else "",
-                    "LASTSIGNAL_TYPESCRIPT_DROP_REPLY": "1" if drop_creation_reply else "0",
-                    "LASTSIGNAL_TYPESCRIPT_CANCEL_LOG": str(typescript_cancel_log),
-                })
+
+                async def launch_typescript_owner(name: str, port: int, *, hold_admission: bool, hold_reply: bool):
+                    return await launch(stack, directory, name, [node, str(sdk / "server.mts")], port=port, env={
+                        **os.environ,
+                        "LASTSIGNAL_DB": str(db),
+                        "LASTSIGNAL_TYPESCRIPT_PORT": str(port),
+                        "LASTSIGNAL_TYPESCRIPT_OPERATION": running_id,
+                        "LASTSIGNAL_TYPESCRIPT_TASK_ID": shared_handle,
+                        "LASTSIGNAL_TYPESCRIPT_ADMISSION_GATE": str(typescript_gate) if hold_admission else "",
+                        "LASTSIGNAL_TYPESCRIPT_DROP_REPLY": "1" if hold_reply else "0",
+                        "LASTSIGNAL_TYPESCRIPT_CANCEL_LOG": str(typescript_cancel_log),
+                    })
+
+                original_owner = await launch_typescript_owner(
+                    "typescript-mcp", native_port, hold_admission=stop_first and not owner_restart,
+                    hold_reply=drop_creation_reply,
+                )
+                if owner_restart:
+                    proxy_listener = stack.enter_context(new_listener())
+                    proxy_client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=70))
+                    owner_proxy = OwnerRestartProxy(
+                        proxy_client, db, running_id, f"{local_url(native_port)}/mcp", hold_start=stop_first,
+                    )
+                    await stack.enter_async_context(serve(owner_proxy.app, proxy_listener))
+                    stack.callback(owner_proxy.release.set)
+                    native_port = proxy_listener.getsockname()[1]
             else:
                 app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
                                          deliver_cancel_to_worker=recover_handle, cancel_in_flight=fence_outage,
@@ -385,6 +406,23 @@ async def run_scenario(
 
         async def stop_admission() -> dict:
             return await native_tasks.stop_admission(root_id, running_id, control_token=authority.control_token)
+
+        async def restart_typescript_owner() -> dict:
+            if original_owner.poll() is not None:
+                raise RuntimeError("MCP owner exited before the crash injection")
+            original_owner.kill()
+            exit_code = await asyncio.to_thread(original_owner.wait, 5)
+            crash_seq = owner_proxy.record("mcp_owner_crash_observed")
+            replacement_port = free_port()
+            replacement = await launch_typescript_owner(
+                "typescript-mcp-restarted", replacement_port, hold_admission=False, hold_reply=False,
+            )
+            owner_proxy.owner_url = f"{local_url(replacement_port)}/mcp"
+            ready_seq = owner_proxy.record("mcp_owner_replacement_ready")
+            return {
+                "original_pid": original_owner.pid, "original_exit_code": exit_code,
+                "replacement_pid": replacement.pid, "crash_seq": crash_seq, "replacement_ready_seq": ready_seq,
+            }
 
         sandbox_key = secrets.token_urlsafe(24)
         sandbox_config = configure(
@@ -508,6 +546,7 @@ async def run_scenario(
                     "LASTSIGNAL_DELEGATE_MCP_TARGET": native_tasks.target or "",
                     "LASTSIGNAL_DELEGATE_EPOCH": str(authority.grant.epoch), "LASTSIGNAL_DELEGATE_GRANT": authority.grant.token,
                     "LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND": "1" if before_send else "0",
+                    "LASTSIGNAL_DELEGATE_MCP_READ_TIMEOUT": "12" if owner_restart and stop_first else "3",
                 }
                 delegate_command = [sys.executable, "-m", "aaif_integration.restart_delegate"]
                 original = await launch(stack, directory, "a2a-original", delegate_command, env=delegate_env, port=a2a_port)
@@ -515,7 +554,9 @@ async def run_scenario(
                 task_id = await delegate_test(client, a2a_base, message_id=message_id)
                 if stop_first:
                     try:
-                        if typescript_owner:
+                        if owner_restart:
+                            await asyncio.wait_for(owner_proxy.buffered.wait(), timeout=140)
+                        elif typescript_owner:
                             await eventually(lambda: any(
                                 event["kind"] == "mcp_release_arrived_before_admission"
                                 for event in observations(db, running_id)
@@ -524,11 +565,19 @@ async def run_scenario(
                             await asyncio.wait_for(admission_arrived.wait(), timeout=140)
                         owner_stop = await stop_admission()
                         check_release_grant(db, agent.execution_id, authority.grant)
+                        if owner_restart:
+                            owner_restart_evidence = await restart_typescript_owner()
+                            owner_restart_evidence["stop_after_restart"] = await stop_admission()
                     finally:
-                        if typescript_owner:
+                        if owner_restart:
+                            owner_proxy.release.set()
+                        elif typescript_owner:
                             typescript_gate.touch()
                         else:
                             release_admission.set()
+                elif owner_restart:
+                    await eventually(lambda: get_state(db, running_id) == "queued", timeout=140)
+                    owner_restart_evidence = await restart_typescript_owner()
                 if before_send:
                     await eventually(lambda: read_intent(db, running_id) is not None or original.poll() is not None,
                                      timeout=145)
@@ -930,13 +979,14 @@ async def run_scenario(
                     intent = read_intent(db, running_id)
                     sandbox_checks = observations(db, sandbox.execution_id)
                     if stop_first:
+                        request_waited = "mcp_release_buffered_outside_owner" if owner_restart else "mcp_release_arrived_before_admission"
                         outcome_checks = {
                             "late_response_denied_at_gateway": late_denied,
                             "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
                             "owner_closed_admission_before_original_call_was_accepted": (
                                 owner_stop["task_id"] is None
                                 and sequence["delegate_dispatch_intent_saved"]
-                                < sequence["mcp_release_arrived_before_admission"]
+                                < sequence[request_waited]
                                 < owner_stop["stop_seq"] == sequence["native_release_stop_accepted"]
                                 < sequence["mcp_release_denied_after_admission_stop"] < revoked_seq
                                 and "worker_claimed" not in kinds and get_execution(db, running_id) is None
@@ -1123,12 +1173,15 @@ async def run_scenario(
                             ),
                         })
                     if not (before_send or stop_first):
+                        lost_reply_event = (
+                            "mcp_owner_disconnected_before_creation_reply" if owner_restart else "mcp_task_creation_reply_lost"
+                        )
                         outcome_checks.update({
                             "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
                             "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
                             "mcp_creation_reply_lost_before_handle_persisted": not original_task.get("artifacts")
                             and sequence["delegate_dispatch_intent_saved"] < sequence["job_accepted"]
-                            < sequence["mcp_task_creation_reply_lost"] < sequence["delegate_replayed_intent_without_redispatch"],
+                            < sequence[lost_reply_event] < sequence["delegate_replayed_intent_without_redispatch"],
                         })
                     outcome_checks.update({
                         "a2a_sandbox_command_verified": any(e["kind"] == "sandbox_test_passed" for e in sandbox_checks),
@@ -1262,13 +1315,30 @@ async def run_scenario(
                         if not stop_first:
                             outcome_checks["owner_returned_original_handle_before_native_cancel"] = (
                                 owner_stop["task_id"] == release_task_id
-                                and sequence["job_accepted"] < sequence["mcp_task_creation_reply_lost"]
+                                and sequence["job_accepted"] < sequence[lost_reply_event]
                                 < owner_stop["stop_seq"] == sequence["native_release_stop_accepted"]
                                 < sequence["mcp_task_cancel_received"]
                             )
                         experiment["missing_handle"]["admission_stop"] = {
                             "order": admission_order, "owner": "typescript_sdk" if typescript_owner else "python", **owner_stop,
                         }
+                        if owner_restart:
+                            crash = owner_restart_evidence["crash_seq"]
+                            ready = owner_restart_evidence["replacement_ready_seq"]
+                            forwarded = sequence["mcp_release_forwarded_to_owner"]
+                            outcome_checks["owner_restarted_during_original_call"] = (
+                                owner_restart_evidence["original_exit_code"] == -signal.SIGKILL
+                                and owner_restart_evidence["original_pid"] != owner_restart_evidence["replacement_pid"]
+                                and kinds.count("mcp_release_forwarded_to_owner") == 1
+                                and (owner_stop["stop_seq"] < crash < ready < forwarded
+                                     < sequence["mcp_release_denied_after_admission_stop"]
+                                     and owner_restart_evidence["stop_after_restart"] == owner_stop
+                                     if stop_first else
+                                     forwarded < sequence["job_accepted"] < crash < ready
+                                     < owner_stop["stop_seq"] < sequence["mcp_task_cancel_received"]
+                                     and kinds.count("mcp_owner_disconnected_before_creation_reply") == 1)
+                            )
+                            experiment["missing_handle"]["owner_restart"] = owner_restart_evidence
                 elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)
