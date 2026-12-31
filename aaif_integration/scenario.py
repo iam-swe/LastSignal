@@ -40,7 +40,7 @@ from aaif_integration.gateway import start_policy
 from aaif_integration.lost_reply import observe_effect, observe_task
 from aaif_integration.model_provider import ModelProviders, REVIEW_MODEL, read_late_release
 from aaif_integration.native_tasks import EXTENSION, PROTOCOL, NativeTaskClient, native_release_app
-from aaif_integration.prerequisites import TOOLS, executable, sandbox_environment
+from aaif_integration.prerequisites import TOOLS, SetupError, executable, sandbox_environment
 from aaif_integration.restart_delegate import RECOVERY_ARTIFACT, read_intent, read_task_in_state, sandbox_handle
 
 
@@ -224,7 +224,10 @@ async def run_scenario(
     controller_crash: bool = False, federated: bool = False,
     canary_order: PromotionOrder | None = None, rollback: bool = False, fence_outage: bool = False,
     admission_order: Literal["stop_first", "call_first"] | None = None,
+    typescript_owner: bool = False,
 ) -> dict:
+    if typescript_owner and admission_order is None:
+        raise ValueError("The TypeScript owner is available for the admission race")
     stop_first = admission_order == "stop_first"
     if admission_order is not None:
         if admission_order not in ("stop_first", "call_first") or (
@@ -265,6 +268,11 @@ async def run_scenario(
     goose_binary = executable("goose", "LASTSIGNAL_GOOSE")
     sandbox_binary = executable("opensandbox-server", "LASTSIGNAL_OPENSANDBOX_SERVER")
     sandbox_env = sandbox_environment()
+    if typescript_owner:
+        node = shutil.which("node")
+        sdk = CONFIG / "typescript_mcp"
+        if node is None or not (sdk / "node_modules" / "@modelcontextprotocol" / "server").is_dir():
+            raise SetupError("Install Node.js 22.18 or later and run npm ci --prefix aaif_integration/typescript_mcp")
 
     async with AsyncExitStack() as stack:
         directory = Path(stack.enter_context(TemporaryDirectory(prefix="lastsignal-aaif-")))
@@ -306,6 +314,8 @@ async def run_scenario(
         owner_stop = None
         admission_arrived = asyncio.Event()
         release_admission = asyncio.Event()
+        typescript_gate = directory / "typescript-admission.open"
+        typescript_cancel_log = directory / "typescript-cancels.jsonl"
 
         async def delay_native_admission(execution_id: str) -> None:
             if execution_id == running_id:
@@ -315,8 +325,11 @@ async def run_scenario(
                 await release_admission.wait()
 
         if native:
-            listener = stack.enter_context(new_listener())
-            native_port = listener.getsockname()[1]
+            if typescript_owner:
+                native_port = free_port()
+            else:
+                listener = stack.enter_context(new_listener())
+                native_port = listener.getsockname()[1]
             drop_creation_reply = missing_handle and not (before_send or stop_first)
             local_handles = None
             target_cancels: list[str] = []
@@ -336,12 +349,25 @@ async def run_scenario(
                 unrelated_tasks = NativeTaskClient(task_http, tasks_url, target=UNRELATED_RELEASE_TARGET)
                 peer_target = f'      - name: {UNRELATED_RELEASE_TARGET}\n        mcp: {{host: "{peer_url}/mcp"}}'
                 target_databases = {"lastsignal": db, NATIVE_RELEASE_TARGET: db, UNRELATED_RELEASE_TARGET: unrelated_db}
-            app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
-                                     deliver_cancel_to_worker=recover_handle, cancel_in_flight=fence_outage,
-                                     task_handles=local_handles,
-                                     received_cancels=target_cancels if federated else None,
-                                     before_admission=delay_native_admission if stop_first else None)
-            await stack.enter_async_context(serve(app, listener))
+            if typescript_owner:
+                typescript_cancel_log.write_text("", encoding="utf-8")
+                await launch(stack, directory, "typescript-mcp", [node, str(sdk / "server.mts")], port=native_port, env={
+                    **os.environ,
+                    "LASTSIGNAL_DB": str(db),
+                    "LASTSIGNAL_TYPESCRIPT_PORT": str(native_port),
+                    "LASTSIGNAL_TYPESCRIPT_OPERATION": running_id,
+                    "LASTSIGNAL_TYPESCRIPT_TASK_ID": shared_handle,
+                    "LASTSIGNAL_TYPESCRIPT_ADMISSION_GATE": str(typescript_gate) if stop_first else "",
+                    "LASTSIGNAL_TYPESCRIPT_DROP_REPLY": "1" if drop_creation_reply else "0",
+                    "LASTSIGNAL_TYPESCRIPT_CANCEL_LOG": str(typescript_cancel_log),
+                })
+            else:
+                app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
+                                         deliver_cancel_to_worker=recover_handle, cancel_in_flight=fence_outage,
+                                         task_handles=local_handles,
+                                         received_cancels=target_cancels if federated else None,
+                                         before_admission=delay_native_admission if stop_first else None)
+                await stack.enter_async_context(serve(app, listener))
             native_tasks = NativeTaskClient(task_http, tasks_url, target=NATIVE_RELEASE_TARGET if federated else None)
             task_authorization = ""
             if lost_reply:
@@ -489,11 +515,20 @@ async def run_scenario(
                 task_id = await delegate_test(client, a2a_base, message_id=message_id)
                 if stop_first:
                     try:
-                        await asyncio.wait_for(admission_arrived.wait(), timeout=140)
+                        if typescript_owner:
+                            await eventually(lambda: any(
+                                event["kind"] == "mcp_release_arrived_before_admission"
+                                for event in observations(db, running_id)
+                            ), timeout=140)
+                        else:
+                            await asyncio.wait_for(admission_arrived.wait(), timeout=140)
                         owner_stop = await stop_admission()
                         check_release_grant(db, agent.execution_id, authority.grant)
                     finally:
-                        release_admission.set()
+                        if typescript_owner:
+                            typescript_gate.touch()
+                        else:
+                            release_admission.set()
                 if before_send:
                     await eventually(lambda: read_intent(db, running_id) is not None or original.poll() is not None,
                                      timeout=145)
@@ -1181,6 +1216,10 @@ async def run_scenario(
                     if federated:
                         unrelated_commit = effect_seq(unrelated_db, other_id)
                         unrelated_result = unrelated_terminal.get("result", {})
+                        if typescript_owner:
+                            target_cancels = [
+                                json.loads(line) for line in typescript_cancel_log.read_text(encoding="utf-8").splitlines()
+                            ]
                         if stop_first:
                             outcome_checks["no_target_task_or_native_cancel"] = (
                                 release_task_id is None and not target_cancels and not unrelated_cancels
@@ -1227,7 +1266,9 @@ async def run_scenario(
                                 < owner_stop["stop_seq"] == sequence["native_release_stop_accepted"]
                                 < sequence["mcp_task_cancel_received"]
                             )
-                        experiment["missing_handle"]["admission_stop"] = {"order": admission_order, **owner_stop}
+                        experiment["missing_handle"]["admission_stop"] = {
+                            "order": admission_order, "owner": "typescript_sdk" if typescript_owner else "python", **owner_stop,
+                        }
                 elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)

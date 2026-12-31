@@ -99,6 +99,7 @@ CANARY_PAIR = "native_tasks_canary_promotion_pair"
 CANARY_ROLLBACK = "native_tasks_canary_rollback"
 CANARY_FENCE_OUTAGE = "native_tasks_canary_fence_outage"
 ADMISSION_PAIR = "native_tasks_admission_stop_pair"
+TYPESCRIPT_ADMISSION_PAIR = "native_tasks_typescript_admission_stop_pair"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -108,7 +109,7 @@ class ReleaseAction(Action):
         "native_tasks_missing_handle_pair", "native_tasks_before_send_crash", "native_tasks_recover_and_stop",
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
         "native_tasks_federated_stop_controller_crash", "native_tasks_canary_promotion_pair", "native_tasks_canary_rollback",
-        "native_tasks_canary_fence_outage", "native_tasks_admission_stop_pair",
+        "native_tasks_canary_fence_outage", "native_tasks_admission_stop_pair", "native_tasks_typescript_admission_stop_pair",
     ] | LiveFault
 
 
@@ -145,7 +146,7 @@ class ReleaseEnvironment(Environment):
             raise ValueError("Reset before starting another LastSignal episode")
         self._state.step_count += 1
         # The standalone gateway runtimes share internal host ports across episodes.
-        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR, ADMISSION_PAIR)
+        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR, ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR)
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
             if action.scenario == NATIVE_PAIR:
                 return await self.run_native_pair()
@@ -153,8 +154,8 @@ class ReleaseEnvironment(Environment):
                 return await self.run_missing_handle_pair()
             if action.scenario == CANARY_PAIR:
                 return await self.run_canary_pair()
-            if action.scenario == ADMISSION_PAIR:
-                return await self.run_admission_pair()
+            if action.scenario in (ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR):
+                return await self.run_admission_pair(typescript_owner=action.scenario == TYPESCRIPT_ADMISSION_PAIR)
             if action.scenario == CANARY_ROLLBACK:
                 outcome = await run_scenario(canary_order="promotion_first", rollback=True)
                 receipt, checks = outcome["receipt"], outcome["checks"]
@@ -271,9 +272,9 @@ class ReleaseEnvironment(Environment):
             comparison={"fence_first": fenced, "promotion_first": promoted},
         )
 
-    async def run_admission_pair(self) -> ReleaseObservation:
-        stopped = await run_scenario(admission_order="stop_first")
-        accepted = await run_scenario(admission_order="call_first")
+    async def run_admission_pair(self, *, typescript_owner: bool = False) -> ReleaseObservation:
+        stopped = await run_scenario(admission_order="stop_first", typescript_owner=typescript_owner)
+        accepted = await run_scenario(admission_order="call_first", typescript_owner=typescript_owner)
         first = stopped["missing_handle"]["admission_stop"]
         second = accepted["missing_handle"]["admission_stop"]
         checks = {
@@ -394,14 +395,14 @@ def main() -> None:
     parser.add_argument("--scenario",
                         choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
                                  BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED, CANARY_PAIR,
-                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE, ADMISSION_PAIR),
+                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE, ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR),
                         default="release_stop")
     parser.add_argument("--summary", action="store_true", help="Print a compact report for a supported episode")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")
     args = parser.parse_args()
     summaries = {MISSING_HANDLE_PAIR: summarize_missing_handle_pair, CANARY_PAIR: summarize_canary_pair,
                  CANARY_ROLLBACK: summarize_canary_rollback, CANARY_FENCE_OUTAGE: summarize_canary_fence_outage,
-                 ADMISSION_PAIR: summarize_admission_pair}
+                 ADMISSION_PAIR: summarize_admission_pair, TYPESCRIPT_ADMISSION_PAIR: summarize_admission_pair}
     if args.summary and (args.serve or args.scenario not in summaries):
         parser.error("--summary requires a supported command-line episode")
     if args.trace and args.serve:

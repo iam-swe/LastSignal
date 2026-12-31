@@ -438,6 +438,23 @@ The A2A restart and Stop replay leave the target submission count at
 commits its release. The proof covers the owner that records and enforces
 the admission Stop.
 
+To run the same pair against the second MCP owner, install Node.js 22.18
+or later and run from the source checkout:
+
+```bash
+npm ci --prefix aaif_integration/typescript_mcp
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_typescript_admission_stop_pair --summary --trace typescript-admission-stop-pair.json
+```
+
+This variant uses the official MCP TypeScript SDK for the target owner's
+wire protocol and native task lifecycle. Its TypeScript task store records
+Stop and task creation in the same SQLite ledger used by the release worker
+and the independent harness checks. The Python MCP owner still serves the
+unrelated release through the same agentgateway route. OpenEnv applies the
+same checks to both orderings, including one dispatch, zero target writes,
+and a commit from the unrelated release.
+
 #### Stop the running release after recovering the lost handle
 
 Use the same [pinned live setup](#run-the-episode). Both runs exercise all ten
