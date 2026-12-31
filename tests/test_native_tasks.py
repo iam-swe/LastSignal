@@ -14,11 +14,61 @@ from ledger import (
     accept_workflow_stop, acknowledge_destination_cancellation, begin_destination_dispatch, claim_job, commit_released_job,
     connect, create_authorized_execution, create_execution, destination_cancel_delivered, effect_seq, get_execution, init_db,
     mark_controller_cancelled, observations, read_workflow_stop, release_test_gate, revoke_authority,
+    NativeReleaseStopped,
 )
 from verification import RuntimeEvidence, verify_stop
 
 
 class NativeTasksTest(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_stop_rejects_late_call_and_is_scoped_to_the_root(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authority = create_authorized_execution(db)
+            other = create_authorized_execution(db)
+            root = authority.execution.execution_id
+            other_root = other.execution.execution_id
+            app = native_release_app(db)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture.local") as client:
+                tasks = NativeTaskClient(client, "/mcp")
+                for token in (authority.grant.token, other.control_token):
+                    with self.assertRaises(TaskProtocolError):
+                        await tasks.stop_admission(root, "release", control_token=token)
+                self.assertEqual(observations(db, "release"), [])
+                stop = await tasks.stop_admission(root, "release", control_token=authority.control_token)
+                self.assertIsNone(stop["task_id"])
+                with self.assertRaises(NativeReleaseStopped):
+                    await tasks.start(release_arguments("release", root, authority.grant))
+                self.assertIsNone(get_execution(db, "release"))
+
+                await tasks.start(release_arguments("release", other_root, other.grant))
+                self.assertEqual(await tasks.stop_admission(root, "release", control_token=authority.control_token), stop)
+                self.assertEqual(claim_job(db), "release")
+                release_test_gate(db, "release")
+                self.assertTrue(commit_released_job(db, "release"))
+                self.assertIsNotNone(effect_seq(db, "release"))
+
+    async def test_admission_stop_returns_original_task_and_native_cancel_still_works(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "ledger.sqlite"
+            init_db(db)
+            authority = create_authorized_execution(db)
+            root = authority.execution.execution_id
+            app = native_release_app(db, deliver_cancel_to_worker=True, task_handles={"release": "opaque"})
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture.local") as client:
+                tasks = NativeTaskClient(client, "/mcp")
+                await tasks.start(release_arguments("release", root, authority.grant))
+                stop = await tasks.stop_admission(root, "release", control_token=authority.control_token)
+                self.assertEqual(stop["task_id"], "opaque")
+                self.assertEqual(await tasks.cancel(stop["task_id"], control_token=authority.control_token), "acknowledged")
+                self.assertEqual(await tasks.stop_admission(root, "release", control_token=authority.control_token), stop)
+                with self.assertRaises(NativeReleaseStopped):
+                    await tasks.start(release_arguments("release", root, authority.grant))
+            kinds = [event["kind"] for event in observations(db, "release")]
+            self.assertEqual(kinds.count("job_accepted"), 1)
+            self.assertEqual(kinds.count("native_release_stop_accepted"), 1)
+            self.assertIsNone(effect_seq(db, "release"))
+
     async def test_federated_lookup_qualifies_an_opaque_owner_local_handle(self):
         requests = []
 

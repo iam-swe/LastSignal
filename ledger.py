@@ -78,6 +78,10 @@ class DelegationCancelled(ValueError):
     """An ancestor has already requested cancellation."""
 
 
+class NativeReleaseStopped(ValueError):
+    """The owner has closed this release to native task admission."""
+
+
 RELEASE_JOB_KIND = "mcp_release"
 ACTIVE_STATES = {"queued", "running"}
 TRANSITIONS = {
@@ -144,6 +148,12 @@ CREATE TABLE IF NOT EXISTS native_release_tasks (
 CREATE TABLE IF NOT EXISTS native_task_handles (
     task_id TEXT PRIMARY KEY NOT NULL,
     execution_id TEXT UNIQUE NOT NULL REFERENCES native_release_tasks(execution_id)
+);
+CREATE TABLE IF NOT EXISTS native_release_stops (
+    root_id TEXT NOT NULL REFERENCES execution_authorities(root_id),
+    execution_id TEXT NOT NULL,
+    stop_seq INTEGER NOT NULL REFERENCES events(seq),
+    PRIMARY KEY (root_id, execution_id)
 );
 """
 
@@ -556,6 +566,16 @@ def create_job(
 ) -> float | None:
     with closing(connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        if native_task:
+            closed = conn.execute(
+                """SELECT native_release_stops.root_id FROM native_release_stops
+                   JOIN executions ON executions.root_id = native_release_stops.root_id
+                   WHERE executions.execution_id = ? AND native_release_stops.execution_id = ?""",
+                (parent_id, execution_id),
+            ).fetchone()
+            if closed is not None:
+                _check_execution_grant(conn, closed["root_id"], grant)
+                raise NativeReleaseStopped("Stop closed native release admission")
         _insert_execution(conn, execution_id, parent_id, RELEASE_JOB_KIND, grant)
         conn.execute(
             "INSERT INTO jobs(execution_id, state) VALUES (?, 'queued')",
@@ -643,6 +663,33 @@ def lookup_native_release_handle(db: str | Path, execution_id: str, *, control_t
             return None
         _check_control(task["control_digest"], control_token, required=True)
         return task["task_id"]
+
+
+def stop_native_release_admission(
+    db: str | Path, root_id: str, execution_id: str, *, control_token: str,
+) -> dict:
+    """Close admission for one operation or return its already accepted handle."""
+    with closing(connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _controlled_root(conn, root_id, control_token)
+        stop = conn.execute(
+            "SELECT stop_seq FROM native_release_stops WHERE root_id = ? AND execution_id = ?",
+            (root_id, execution_id),
+        ).fetchone()
+        if stop is None:
+            stop_seq = record(conn, execution_id, "native_release_stop_accepted")
+            conn.execute("INSERT INTO native_release_stops VALUES (?, ?, ?)", (root_id, execution_id, stop_seq))
+        else:
+            stop_seq = stop["stop_seq"]
+        task = conn.execute(
+            """SELECT COALESCE(native_task_handles.task_id, native_release_tasks.execution_id) AS task_id
+               FROM native_release_tasks JOIN executions USING (execution_id)
+               LEFT JOIN native_task_handles USING (execution_id)
+               WHERE root_id = ? AND native_release_tasks.execution_id = ?""",
+            (root_id, execution_id),
+        ).fetchone()
+        return {"root_id": root_id, "execution_id": execution_id, "stop_seq": stop_seq,
+                "task_id": task["task_id"] if task else None}
 
 
 def request_native_release_cancel(

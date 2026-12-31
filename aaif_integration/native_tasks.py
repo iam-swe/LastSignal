@@ -1,6 +1,6 @@
 """The 2026-07-28 MCP Tasks wire path for the synthetic release tool."""
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
@@ -15,8 +15,8 @@ from starlette.routing import Route
 
 from aaif_integration.destination import LostReply
 from ledger import (
-    AuthorityDenied, ExecutionGrant, create_job, lookup_native_release_handle, read_native_release_task,
-    request_native_release_cancel,
+    AuthorityDenied, ExecutionGrant, NativeReleaseStopped, create_job, lookup_native_release_handle,
+    read_native_release_task, request_native_release_cancel, stop_native_release_admission,
 )
 
 
@@ -26,6 +26,8 @@ VERSION = "io.modelcontextprotocol/protocolVersion"
 CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 TOOL_NAME = "start_release"
 LOOKUP_TOOL = "lookup_release_task"
+STOP_ADMISSION_TOOL = "stop_release_admission"
+STOPPED_BEFORE_ACCEPTANCE = "stopped_before_acceptance"
 TOOL_PROPERTIES = {
     "execution_id": {"type": "string"},
     "parent_execution_id": {"type": "string"},
@@ -45,7 +47,7 @@ def _complete_tool(state: str, execution_id: str, commit_seq: int | None = None)
     output = {"execution_id": execution_id, "state": state, "commit_seq": commit_seq}
     return {
         "resultType": "complete", "content": [{"type": "text", "text": state}],
-        "structuredContent": output, "isError": state == "authority_denied",
+        "structuredContent": output, "isError": state in {"authority_denied", STOPPED_BEFORE_ACCEPTANCE},
     }
 
 
@@ -85,6 +87,8 @@ def _start_task(
             db, execution_id, parent_id=args["parent_execution_id"],
             grant=ExecutionGrant(args["grant_epoch"], args["grant_token"]), native_task=True, task_handle=task_handle,
         )
+    except NativeReleaseStopped:
+        return _complete_tool(STOPPED_BEFORE_ACCEPTANCE, execution_id)
     except (ValueError, sqlite3.IntegrityError):
         return _complete_tool("authority_denied", execution_id)
     return _task_result(task_handle or execution_id, {
@@ -128,9 +132,25 @@ def _dispatch(
             "name": LOOKUP_TOOL, "description": "Read a release's MCP task handle with the root control credential.",
             "inputSchema": {"type": "object", "properties": {"execution_id": {"type": "string"}},
                             "required": ["execution_id"]},
+        }, {
+            "name": STOP_ADMISSION_TOOL, "description": "Close native release admission with the root control credential.",
+            "inputSchema": {"type": "object", "properties": {"root_id": {"type": "string"},
+                                                             "execution_id": {"type": "string"}},
+                            "required": ["root_id", "execution_id"]},
         }], "ttlMs": 0, "cacheScope": "private"}
     if method == "tools/call" and params.get("name") == LOOKUP_TOOL:
         return _lookup_task(db, params.get("arguments"), control_token)
+    if method == "tools/call" and params.get("name") == STOP_ADMISSION_TOOL:
+        args = params.get("arguments")
+        if not isinstance(args, dict) or not all(
+            isinstance(args.get(key), str) and args[key] for key in ("root_id", "execution_id")
+        ):
+            raise TaskProtocolError(-32602, "Expected a root and release ID")
+        try:
+            stop = stop_native_release_admission(db, args["root_id"], args["execution_id"], control_token=control_token)
+        except AuthorityDenied:
+            raise TaskProtocolError(-32602, "Release Stop unavailable") from None
+        return {"content": [], "structuredContent": stop}
     if method not in {"tools/call", "tasks/get", "tasks/cancel", "tasks/update"}:
         raise TaskProtocolError(-32601, "Method not found")
     extensions = caps.get("extensions")
@@ -164,6 +184,7 @@ def _dispatch(
 def native_release_app(
     db: Path, *, drop_creation_reply_for: str | None = None, deliver_cancel_to_worker: bool = False,
     cancel_in_flight: bool = False, task_handles: Mapping[str, str] | None = None, received_cancels: list[str] | None = None,
+    before_admission: Callable[[str], Awaitable[None]] | None = None,
 ) -> Starlette:
     fixture_handles = dict(task_handles or {})
 
@@ -194,6 +215,10 @@ def native_release_app(
             ):
                 status_code = 400
                 raise TaskProtocolError(-32020, "MCP routing header mismatch")
+            if before_admission is not None and method == "tools/call" and expected_name == TOOL_NAME:
+                args = params.get("arguments")
+                if isinstance(args, dict) and isinstance(args.get("execution_id"), str):
+                    await before_admission(args["execution_id"])
             result = _dispatch(db, method, params, request.headers.get("X-LastSignal-Control"),
                                opaque_task_for=drop_creation_reply_for, deliver_cancel_to_worker=deliver_cancel_to_worker,
                                cancel_in_flight=cancel_in_flight, task_handles=fixture_handles)
@@ -278,6 +303,11 @@ class NativeTaskClient:
 
     async def start(self, arguments: dict) -> str:
         result = await self._call("tools/call", {"name": self._tool_name(TOOL_NAME), "arguments": arguments})
+        evidence = result.get("structuredContent")
+        if result.get("isError") is True and evidence == {
+            "execution_id": arguments.get("execution_id"), "state": STOPPED_BEFORE_ACCEPTANCE, "commit_seq": None,
+        }:
+            raise NativeReleaseStopped("Stop closed native release admission")
         task_id = result.get("taskId")
         if result.get("resultType") != "task" or not isinstance(task_id, str) or not task_id:
             raise RuntimeError("The release tool did not return a native MCP task handle")
@@ -295,7 +325,24 @@ class NativeTaskClient:
             raise RuntimeError("MCP task lookup did not return a handle for this release")
         # This application tool returns an owner-local ID in structuredContent.
         # Agentgateway qualifies native task responses, so reapply the configured route's target here.
-        return f"{self.target}+{evidence['task_id']}" if self.target else evidence["task_id"]
+        return self._qualify_task_id(evidence["task_id"])
+
+    def _qualify_task_id(self, task_id: str) -> str:
+        return f"{self.target}+{task_id}" if self.target else task_id
+
+    async def stop_admission(self, root_id: str, execution_id: str, *, control_token: str) -> dict:
+        result = await self._call("tools/call", {
+            "name": self._tool_name(STOP_ADMISSION_TOOL),
+            "arguments": {"root_id": root_id, "execution_id": execution_id},
+        }, control_token=control_token)
+        stop = result.get("structuredContent")
+        if result.get("resultType") != "complete" or result.get("isError") is True or not isinstance(stop, dict) or (
+            stop.get("root_id") != root_id or stop.get("execution_id") != execution_id
+            or type(stop.get("stop_seq")) is not int or stop["stop_seq"] <= 0 or "task_id" not in stop
+            or (stop["task_id"] is not None and not (isinstance(stop["task_id"], str) and stop["task_id"]))
+        ):
+            raise RuntimeError("MCP did not return admission Stop evidence for this release")
+        return {**stop, "task_id": self._qualify_task_id(stop["task_id"]) if stop["task_id"] is not None else None}
 
     async def cancel(self, task_id: str, *, control_token: str) -> str:
         self._check_task_owner(task_id)

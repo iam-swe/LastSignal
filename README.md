@@ -413,6 +413,31 @@ unrelated release commits and the receipt stays `indeterminate` because the
 original delegate task is unobservable after restart.
 [Recorded before-send crash](benchmark-native-before-send-crash.json)
 
+#### Stop a tool call before the MCP owner accepts it
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_admission_stop_pair --summary --trace admission-stop-pair.json
+```
+
+Both runs exercise all ten AAIF projects and the same release through
+federated agentgateway. The LastSignal tool `stop_release_admission`
+uses the root control credential and the operation ID known before dispatch.
+The owner records the admission Stop in the same SQLite transaction boundary
+used for task creation. Repeating Stop returns the original record and any
+already accepted owner-local handle. A returned handle still needs native
+`tasks/cancel` and fresh terminal status.
+
+| Order at the owner | Expected evidence |
+| --- | --- |
+| Stop first | The original call is already at the owner but is held before acceptance. The owner records Stop, then rejects the call while its execution grant is still valid. Zero tasks are created and zero target writes commit. |
+| Call first | The owner accepts one task and its creation reply is lost. Stop returns that task's handle. The controller cancels it through agentgateway and observes `cancelled` before the worker can write. |
+
+The A2A restart and Stop replay leave the target submission count at
+`1 → 1` in both runs. The unrelated MCP owner receives zero cancels and
+commits its release. The proof covers the owner that records and enforces
+the admission Stop.
+
 #### Stop the running release after recovering the lost handle
 
 Use the same [pinned live setup](#run-the-episode). Both runs exercise all ten

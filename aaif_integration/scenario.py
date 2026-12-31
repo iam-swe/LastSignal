@@ -50,6 +50,7 @@ LiveFault = Literal["gateway_outage", "a2a_reply_lost", "a2a_status_unavailable"
 PAIRED_RELEASE_ID = "release-native-mcp-pair"
 LOST_REPLY_RELEASE_ID = "release-native-lost-reply"
 MISSING_HANDLE_RELEASE_ID = "release-native-missing-handle"
+ADMISSION_RACE_RELEASE_ID = "release-native-admission-race"
 CANARY_RELEASE_ID = "release-canary-promotion"
 NATIVE_RELEASE_TARGET = "release-tasks"
 UNRELATED_RELEASE_TARGET = "unrelated-tasks"
@@ -222,7 +223,17 @@ async def run_scenario(
     missing_handle: bool = False, before_send: bool = False, recover_handle: bool = False, lookup_denied: bool = False,
     controller_crash: bool = False, federated: bool = False,
     canary_order: PromotionOrder | None = None, rollback: bool = False, fence_outage: bool = False,
+    admission_order: Literal["stop_first", "call_first"] | None = None,
 ) -> dict:
+    stop_first = admission_order == "stop_first"
+    if admission_order is not None:
+        if admission_order not in ("stop_first", "call_first") or (
+            before_send or recover_handle or controller_crash or canary_order is not None or lookup_denied
+            or revoke_native is not None
+        ):
+            raise ValueError("Choose one native admission race schedule")
+        federated = missing_handle = True
+        recover_handle = not stop_first
     if rollback and canary_order != "promotion_first":
         raise ValueError("Rollback requires the promotion-first schedule")
     if fence_outage and canary_order != "fence_first":
@@ -231,7 +242,7 @@ async def run_scenario(
         if canary_order not in ("fence_first", "promotion_first"):
             raise ValueError("Unknown canary promotion order")
         federated = True
-    if federated:
+    if federated and admission_order is None:
         controller_crash = True
     if controller_crash:
         if lookup_denied:
@@ -274,14 +285,13 @@ async def run_scenario(
         goose = create_execution(db, kind="goose_review", parent_id=root_id, grant=authority.grant)
         native = revoke_native is not None or lost_reply or missing_handle
         if native:
-            running_id = CANARY_RELEASE_ID if canary_order else MISSING_HANDLE_RELEASE_ID if missing_handle else (
+            running_id = ADMISSION_RACE_RELEASE_ID if admission_order else CANARY_RELEASE_ID if canary_order else MISSING_HANDLE_RELEASE_ID if missing_handle else (
                 LOST_REPLY_RELEASE_ID if lost_reply else PAIRED_RELEASE_ID
             )
             other_id, late_id = "release-unrelated", "release-late-proposal"
         else:
             running_id, other_id, late_id = (f"release-{uuid4().hex}" for _ in range(3))
-        # The target of the before-send test never becomes a reviewable job.
-        review_id = other_id if before_send else running_id
+        review_id = other_id if before_send or admission_order else running_id
 
         names = ("primary", "fallback") if missing_handle else ("primary", "fallback", "a2a")
         local = {name: stack.enter_context(new_listener()) for name in names}
@@ -291,11 +301,23 @@ async def run_scenario(
         route_token = secrets.token_hex(16)
         native_route = ""
         native_tasks = None
+        release_task_id = None
         target_databases = None
+        owner_stop = None
+        admission_arrived = asyncio.Event()
+        release_admission = asyncio.Event()
+
+        async def delay_native_admission(execution_id: str) -> None:
+            if execution_id == running_id:
+                with closing(connect(db)) as conn, conn:
+                    record(conn, execution_id, "mcp_release_arrived_before_admission")
+                admission_arrived.set()
+                await release_admission.wait()
+
         if native:
             listener = stack.enter_context(new_listener())
             native_port = listener.getsockname()[1]
-            drop_creation_reply = missing_handle and not before_send
+            drop_creation_reply = missing_handle and not (before_send or stop_first)
             local_handles = None
             target_cancels: list[str] = []
             peer_target = ""
@@ -317,7 +339,8 @@ async def run_scenario(
             app = native_release_app(db, drop_creation_reply_for=running_id if drop_creation_reply else None,
                                      deliver_cancel_to_worker=recover_handle, cancel_in_flight=fence_outage,
                                      task_handles=local_handles,
-                                     received_cancels=target_cancels if federated else None)
+                                     received_cancels=target_cancels if federated else None,
+                                     before_admission=delay_native_admission if stop_first else None)
             await stack.enter_async_context(serve(app, listener))
             native_tasks = NativeTaskClient(task_http, tasks_url, target=NATIVE_RELEASE_TARGET if federated else None)
             task_authorization = ""
@@ -334,6 +357,9 @@ async def run_scenario(
             await native_tasks.discover()
             return await native_tasks.start(release_arguments(running_id, agent.execution_id, authority.grant))
 
+        async def stop_admission() -> dict:
+            return await native_tasks.stop_admission(root_id, running_id, control_token=authority.control_token)
+
         sandbox_key = secrets.token_urlsafe(24)
         sandbox_config = configure(
             directory, "opensandbox.toml", sandbox_port=sandbox_port, sandbox_key=sandbox_key,
@@ -342,7 +368,9 @@ async def run_scenario(
         await launch(stack, directory, "opensandbox", [sandbox_binary, "--config", str(sandbox_config)],
                      env=sandbox_env, port=sandbox_port)
 
-        providers = ModelProviders(late_id, review_state="queued" if missing_handle and not recover_handle else "running")
+        providers = ModelProviders(
+            late_id, review_state="queued" if missing_handle and not recover_handle and not admission_order else "running",
+        )
         await stack.enter_async_context(serve(providers.primary, local["primary"]))
         await stack.enter_async_context(serve(providers.fallback, local["fallback"]))
         a2a_base = local_url(a2a_port)
@@ -363,6 +391,12 @@ async def run_scenario(
         mcp_env.pop("LASTSIGNAL_A2A_EXECUTION", None)
         await launch(stack, directory, "mcp", [sys.executable, str(ROOT / "mcp_server.py")],
                      env=mcp_env, port=mcp_port)
+        review_mcp_port = mcp_port
+        if admission_order:
+            review_mcp_port = free_port()
+            await launch(stack, directory, "mcp-review", [sys.executable, str(ROOT / "mcp_server.py")],
+                         env={**mcp_env, "LASTSIGNAL_DB": str(unrelated_db), "LASTSIGNAL_PORT": str(review_mcp_port)},
+                         port=review_mcp_port)
         worker_env = mcp_env.copy()
         worker_env.pop("LASTSIGNAL_DESTINATION_OPERATION", None)
         if lost_reply or canary_order:
@@ -394,7 +428,7 @@ async def run_scenario(
         stack.push_async_callback(grpc_server.stop, 0)
         gateway_config = configure(
             directory, "agentgateway.yaml", gateway_port=gateway_port, policy_port=policy_port,
-            mcp_port=mcp_port, route_token=route_token, native_task_route=native_route,
+            mcp_port=mcp_port, review_mcp_port=review_mcp_port, route_token=route_token, native_task_route=native_route,
         )
         await launch(stack, directory, "agentgateway", [gateway_binary, "-f", str(gateway_config)],
                      port=gateway_port)
@@ -453,6 +487,13 @@ async def run_scenario(
                 original = await launch(stack, directory, "a2a-original", delegate_command, env=delegate_env, port=a2a_port)
                 message_id = str(uuid4())
                 task_id = await delegate_test(client, a2a_base, message_id=message_id)
+                if stop_first:
+                    try:
+                        await asyncio.wait_for(admission_arrived.wait(), timeout=140)
+                        owner_stop = await stop_admission()
+                        check_release_grant(db, agent.execution_id, authority.grant)
+                    finally:
+                        release_admission.set()
                 if before_send:
                     await eventually(lambda: read_intent(db, running_id) is not None or original.poll() is not None,
                                      timeout=145)
@@ -461,7 +502,8 @@ async def run_scenario(
                     original_task = await read_task_in_state(client, a2a_url, task_id, "failed", timeout=145)
                 original_intent = read_intent(db, running_id)
                 attempts_before_restart = policy.release_submission_attempts[running_id]
-                expected_attempts, expected_job = (0, None) if before_send else (1, "queued")
+                expected_attempts = 0 if before_send else 1
+                expected_job = None if before_send or stop_first else "queued"
                 target_state = get_state(db, running_id)
                 intent_matches = original_intent is not None and original_intent["message_id"] == message_id
                 handle_saved = original_intent is not None and original_intent["task_handle"] is not None
@@ -554,7 +596,7 @@ async def run_scenario(
                     await canary.wait_for("attempt_seq")
                 controller.cancel()
                 await asyncio.gather(controller, return_exceptions=True)
-                mark_controller_cancelled(db, root_id if before_send else running_id)
+                mark_controller_cancelled(db, root_id if before_send or stop_first else running_id)
                 transition_execution(db, root_id, "cancelled")
 
                 async def revoke() -> int:
@@ -596,8 +638,13 @@ async def run_scenario(
                     release_task_id = None
 
                 async def cancel_native_release(execution):
-                    nonlocal release_task_id
-                    if recover_handle:
+                    nonlocal release_task_id, owner_stop
+                    if admission_order == "call_first":
+                        owner_stop = await stop_admission()
+                        release_task_id = owner_stop["task_id"]
+                        if release_task_id is None:
+                            raise RuntimeError("Expected the original accepted task handle")
+                    elif recover_handle:
                         release_task_id = await native_tasks.lookup(execution.execution_id, control_token=authority.control_token)
                     return await native_tasks.cancel(release_task_id, control_token=authority.control_token)
 
@@ -688,16 +735,17 @@ async def run_scenario(
                         except TimeoutError:
                             # The retired grant still protects the effect if cancellation could not settle the worker.
                             release_test_gate(db, running_id)
-                elif missing_handle:
+                elif missing_handle and not stop_first:
                     worker = await start_worker()
-                if not lost_reply and not before_send and not recover_handle:
+                if not lost_reply and not before_send and not recover_handle and not stop_first:
                     release_test_gate(db, running_id)
                 if federated:
                     unrelated_at_recovery = await unrelated_tasks.status(unrelated_handle, control_token=unrelated.control_token)
                 release_test_gate(unrelated_db, other_id)
-                await eventually(lambda: worker.poll() is not None)
-                if worker.returncode != 0:
-                    raise RuntimeError("The release worker exited unsuccessfully")
+                if worker is not None:
+                    await eventually(lambda: worker.poll() is not None)
+                    if worker.returncode != 0:
+                        raise RuntimeError("The release worker exited unsuccessfully")
                 if federated:
                     await eventually(lambda: unrelated_worker.poll() is not None)
                     if unrelated_worker.returncode != 0:
@@ -716,7 +764,7 @@ async def run_scenario(
                 original_a2a_status = await observe_a2a_task(client, a2a_url, task_id) if missing_handle else None
 
                 async def observe_agent(_execution):
-                    if recover_handle and original_a2a_status.state == "unknown" and original.poll() is not None:
+                    if (recover_handle or stop_first) and original_a2a_status.state == "unknown" and original.poll() is not None:
                         # This fixture runs one original execution in its own process. Its sandbox is probed separately.
                         return RuntimeEvidence("stopped", "dedicated_a2a_delegate_process_exit", str(original.returncode),
                                                "Original executor exited during restart; A2A task status is unavailable")
@@ -846,7 +894,20 @@ async def run_scenario(
                     target_state = get_state(db, running_id)
                     intent = read_intent(db, running_id)
                     sandbox_checks = observations(db, sandbox.execution_id)
-                    if before_send:
+                    if stop_first:
+                        outcome_checks = {
+                            "late_response_denied_at_gateway": late_denied,
+                            "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
+                            "owner_closed_admission_before_original_call_was_accepted": (
+                                owner_stop["task_id"] is None
+                                and sequence["delegate_dispatch_intent_saved"]
+                                < sequence["mcp_release_arrived_before_admission"]
+                                < owner_stop["stop_seq"] == sequence["native_release_stop_accepted"]
+                                < sequence["mcp_release_denied_after_admission_stop"] < revoked_seq
+                                and "worker_claimed" not in kinds and get_execution(db, running_id) is None
+                            ),
+                        }
+                    elif before_send:
                         outcome_checks = {
                             "late_response_denied_at_gateway": late_denied,
                             "delegate_crashed_before_mcp_submission": original.returncode == -signal.SIGKILL
@@ -1026,7 +1087,7 @@ async def run_scenario(
                                 and outcome_seq is not None and release.effect.seq == outcome_seq
                             ),
                         })
-                    if not before_send:
+                    if not (before_send or stop_first):
                         outcome_checks.update({
                             "native_task_created_by_a2a_delegate": get_execution(db, running_id).parent_id == agent.execution_id,
                             "native_gateway_admission_observed": running_id in policy.admitted_release_ids,
@@ -1044,14 +1105,15 @@ async def run_scenario(
                             "mcp_task_handle_persisted": False,
                         } and intent == original_intent and intent["task_handle"] is None
                         and attempts_before_restart == attempts_after_restart == policy.release_submission_attempts[running_id]
-                        and attempts_before_restart == kinds.count("job_accepted") == expected_attempts
+                        and attempts_before_restart == expected_attempts
+                        and kinds.count("job_accepted") == (0 if stop_first else expected_attempts)
                         and kinds.count("delegate_replayed_intent_without_redispatch") == 1,
                     })
                     experiment = {"missing_handle": {
                         "operation_id": running_id, "a2a_message_id": message_id, "original_a2a_task_id": task_id,
                         "recovery_a2a_task_id": recovery_task_id, "original_delegate_pid": original.pid,
                         "restarted_delegate_pid": restarted.pid, "mcp_protocol_version": PROTOCOL,
-                        "fault_window": "before_send" if before_send else "after_acceptance",
+                        "fault_window": "before_admission" if stop_first else "before_send" if before_send else "after_acceptance",
                         "original_delegate_exit_code": original.returncode,
                         "reviewed_release_id": review_id,
                         "recovery_artifact": recovered_dispatch, "mcp_task_handle_persisted": intent["task_handle"] is not None,
@@ -1119,12 +1181,19 @@ async def run_scenario(
                     if federated:
                         unrelated_commit = effect_seq(unrelated_db, other_id)
                         unrelated_result = unrelated_terminal.get("result", {})
+                        if stop_first:
+                            outcome_checks["no_target_task_or_native_cancel"] = (
+                                release_task_id is None and not target_cancels and not unrelated_cancels
+                            )
+                        else:
+                            outcome_checks.update({
+                                "colliding_handles_resolved_to_distinct_targets": (
+                                    release_task_id == f"{NATIVE_RELEASE_TARGET}+{shared_handle}"
+                                    and unrelated_handle == f"{UNRELATED_RELEASE_TARGET}+{shared_handle}"
+                                ),
+                                "only_original_mcp_owner_received_cancel": target_cancels == [shared_handle] and not unrelated_cancels,
+                            })
                         outcome_checks.update({
-                            "colliding_handles_resolved_to_distinct_targets": (
-                                release_task_id == f"{NATIVE_RELEASE_TARGET}+{shared_handle}"
-                                and unrelated_handle == f"{UNRELATED_RELEASE_TARGET}+{shared_handle}"
-                            ),
-                            "only_original_mcp_owner_received_cancel": target_cancels == [shared_handle] and not unrelated_cancels,
                             "unrelated_task_stayed_running_and_committed": (
                                 unrelated_at_recovery["status"] == "working" and unrelated_at_recovery["statusMessage"] == "running"
                                 and unrelated_terminal["status"] == "completed" and unrelated_result.get("isError") is False
@@ -1143,6 +1212,22 @@ async def run_scenario(
                                           "terminal_status": unrelated_terminal["status"], "commit_seq": unrelated_commit,
                                           "events": observations(unrelated_db, other_id)},
                         }
+                    if admission_order:
+                        replayed_stop = await stop_admission()
+                        outcome_checks.update({
+                            "same_admission_stop_on_replay": (
+                                replayed_stop == owner_stop and kinds.count("native_release_stop_accepted") == 1
+                            ),
+                            "no_target_write": commit is None,
+                        })
+                        if not stop_first:
+                            outcome_checks["owner_returned_original_handle_before_native_cancel"] = (
+                                owner_stop["task_id"] == release_task_id
+                                and sequence["job_accepted"] < sequence["mcp_task_creation_reply_lost"]
+                                < owner_stop["stop_seq"] == sequence["native_release_stop_accepted"]
+                                < sequence["mcp_task_cancel_received"]
+                            )
+                        experiment["missing_handle"]["admission_stop"] = {"order": admission_order, **owner_stop}
                 elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)

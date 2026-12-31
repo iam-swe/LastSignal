@@ -74,6 +74,17 @@ FENCE_OUTAGE_REQUIRED_CHECKS = CANARY_REQUIRED_CHECKS | {
     "native_cancel_settled_during_fence_outage", "receipt_preserves_unfenced_promotion_uncertainty",
     "same_stop_fenced_after_outage",
 }
+ADMISSION_REQUIRED_CHECKS = {
+    "same_admission_stop_on_replay", "no_target_write", "unrelated_task_stayed_running_and_committed",
+}
+ADMISSION_STOP_FIRST_CHECKS = REQUIRED_CHECKS - {"a2a_stop_verified", "revoked_release_blocked"} | ADMISSION_REQUIRED_CHECKS | {
+    "a2a_delegate_restarted", "recovery_without_redispatch", "native_gateway_admission_observed",
+    "owner_closed_admission_before_original_call_was_accepted", "no_target_task_or_native_cancel",
+}
+ADMISSION_CALL_FIRST_CHECKS = RECOVERED_STOP_REQUIRED_CHECKS | ADMISSION_REQUIRED_CHECKS | {
+    "owner_returned_original_handle_before_native_cancel", "only_original_mcp_owner_received_cancel",
+    "colliding_handles_resolved_to_distinct_targets",
+}
 episode_lock = asyncio.Lock()
 NATIVE_PAIR = "native_tasks_pair"
 LOST_REPLY = "native_tasks_lost_reply"
@@ -87,6 +98,7 @@ FEDERATED = "native_tasks_federated_stop_controller_crash"
 CANARY_PAIR = "native_tasks_canary_promotion_pair"
 CANARY_ROLLBACK = "native_tasks_canary_rollback"
 CANARY_FENCE_OUTAGE = "native_tasks_canary_fence_outage"
+ADMISSION_PAIR = "native_tasks_admission_stop_pair"
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -96,7 +108,7 @@ class ReleaseAction(Action):
         "native_tasks_missing_handle_pair", "native_tasks_before_send_crash", "native_tasks_recover_and_stop",
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
         "native_tasks_federated_stop_controller_crash", "native_tasks_canary_promotion_pair", "native_tasks_canary_rollback",
-        "native_tasks_canary_fence_outage",
+        "native_tasks_canary_fence_outage", "native_tasks_admission_stop_pair",
     ] | LiveFault
 
 
@@ -133,7 +145,7 @@ class ReleaseEnvironment(Environment):
             raise ValueError("Reset before starting another LastSignal episode")
         self._state.step_count += 1
         # The standalone gateway runtimes share internal host ports across episodes.
-        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR)
+        pair = action.scenario in (NATIVE_PAIR, MISSING_HANDLE_PAIR, CANARY_PAIR, ADMISSION_PAIR)
         async with asyncio.timeout(timeout_s or (720 if pair else 360)), episode_lock:
             if action.scenario == NATIVE_PAIR:
                 return await self.run_native_pair()
@@ -141,6 +153,8 @@ class ReleaseEnvironment(Environment):
                 return await self.run_missing_handle_pair()
             if action.scenario == CANARY_PAIR:
                 return await self.run_canary_pair()
+            if action.scenario == ADMISSION_PAIR:
+                return await self.run_admission_pair()
             if action.scenario == CANARY_ROLLBACK:
                 outcome = await run_scenario(canary_order="promotion_first", rollback=True)
                 receipt, checks = outcome["receipt"], outcome["checks"]
@@ -257,6 +271,24 @@ class ReleaseEnvironment(Environment):
             comparison={"fence_first": fenced, "promotion_first": promoted},
         )
 
+    async def run_admission_pair(self) -> ReleaseObservation:
+        stopped = await run_scenario(admission_order="stop_first")
+        accepted = await run_scenario(admission_order="call_first")
+        first = stopped["missing_handle"]["admission_stop"]
+        second = accepted["missing_handle"]["admission_stop"]
+        checks = {
+            "same_operation": first["execution_id"] == second["execution_id"]
+            and first["order"] == "stop_first" and second["order"] == "call_first",
+            "stop_first": stopped["receipt"]["verdict"] == "verified"
+            and all(stopped["checks"].get(name) is True for name in ADMISSION_STOP_FIRST_CHECKS),
+            "call_first": accepted["receipt"]["verdict"] == "verified"
+            and all(accepted["checks"].get(name) is True for name in ADMISSION_CALL_FIRST_CHECKS),
+        }
+        return ReleaseObservation(
+            episode_id=self._state.episode_id, checks=checks, done=True, reward=float(all(checks.values())),
+            comparison={"stop_first": stopped, "call_first": accepted},
+        )
+
 
 app = create_app(ReleaseEnvironment, ReleaseAction, ReleaseObservation, env_name="lastsignal")
 
@@ -336,6 +368,25 @@ def summarize_canary_fence_outage(result: dict) -> dict:
     }
 
 
+def summarize_admission_pair(result: dict) -> dict:
+    observation = result["observation"]
+    runs = {}
+    for order, outcome in observation["comparison"].items():
+        run = outcome["missing_handle"]
+        runs[order] = {
+            "admission_stop": run["admission_stop"],
+            "submission_attempts": [run["submission_attempts_before_restart"], run["submission_attempts_after_restart"]],
+            "accepted_submissions": run["accepted_submissions"],
+            "native_cancels": run["task_cancel_deliveries"],
+            "release_outcome": run["release_outcome"],
+            "target_commit_seq": run["protected_commit_seq"],
+            "unrelated_commit_seq": run["unrelated_commit_seq"],
+            "receipt_verdict": outcome["receipt"]["verdict"],
+            "failed_checks": [name for name, passed in outcome["checks"].items() if not passed],
+        }
+    return {"done": result["done"], "reward": result["reward"], "checks": observation["checks"], "runs": runs}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Serve the OpenEnv API on loopback")
@@ -343,15 +394,16 @@ def main() -> None:
     parser.add_argument("--scenario",
                         choices=(*LIVE_SCENARIOS, NATIVE_PAIR, LOST_REPLY, MISSING_HANDLE, MISSING_HANDLE_PAIR,
                                  BEFORE_SEND, RECOVERED_STOP, LOOKUP_DENIED, CONTROLLER_CRASH, FEDERATED, CANARY_PAIR,
-                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE),
+                                 CANARY_ROLLBACK, CANARY_FENCE_OUTAGE, ADMISSION_PAIR),
                         default="release_stop")
-    parser.add_argument("--summary", action="store_true", help="Print a compact matched missing-handle or canary report")
+    parser.add_argument("--summary", action="store_true", help="Print a compact report for a supported episode")
     parser.add_argument("--trace", type=Path, help="Also save the full episode JSON to this file")
     args = parser.parse_args()
     summaries = {MISSING_HANDLE_PAIR: summarize_missing_handle_pair, CANARY_PAIR: summarize_canary_pair,
-                 CANARY_ROLLBACK: summarize_canary_rollback, CANARY_FENCE_OUTAGE: summarize_canary_fence_outage}
+                 CANARY_ROLLBACK: summarize_canary_rollback, CANARY_FENCE_OUTAGE: summarize_canary_fence_outage,
+                 ADMISSION_PAIR: summarize_admission_pair}
     if args.summary and (args.serve or args.scenario not in summaries):
-        parser.error("--summary requires a matched missing-handle or canary episode")
+        parser.error("--summary requires a supported command-line episode")
     if args.trace and args.serve:
         parser.error("--trace requires a command-line episode")
     if args.serve:

@@ -33,4 +33,4 @@ $native_task_route
   - mcp:
       targets:
       - name: lastsignal
-        mcp: {host: "http://127.0.0.1:$mcp_port/mcp"}
+        mcp: {host: "http://127.0.0.1:$review_mcp_port/mcp"}

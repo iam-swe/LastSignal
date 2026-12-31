@@ -9,6 +9,7 @@ from pathlib import Path
 import grpc
 
 from ledger import AuthorityDenied, ExecutionGrant, check_release_grant
+from aaif_integration.native_tasks import LOOKUP_TOOL, STOP_ADMISSION_TOOL
 
 messages, services = grpc.protos_and_services("aaif_integration/ext_mcp.proto")
 
@@ -44,7 +45,8 @@ class ReleasePolicy(services.ExtMcpServicer):
                     db, args["parent_execution_id"], ExecutionGrant(args["grant_epoch"], args["grant_token"])
                 )
                 self.admitted_release_ids.add(args["execution_id"])
-            elif tool not in ("get_release_status", "cancel_release", "revoke_execution", "review_release", "lookup_release_task"):
+            elif tool not in ("get_release_status", "cancel_release", "revoke_execution", "review_release",
+                              LOOKUP_TOOL, STOP_ADMISSION_TOOL):
                 raise AuthorityDenied("Unknown LastSignal tool")
         except (ValueError, sqlite3.Error):
             self.denials += 1

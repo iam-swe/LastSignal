@@ -18,7 +18,7 @@ from aaif_integration.delegation import SandboxTestAgent
 from aaif_integration.native_tasks import NativeTaskClient
 from cancellation import get_a2a_task
 from demo import release_arguments
-from ledger import ExecutionGrant, connect, record, transition_execution
+from ledger import ExecutionGrant, NativeReleaseStopped, connect, record, transition_execution
 
 
 RECOVERY_ARTIFACT = "lastsignal-dispatch-recovery"
@@ -97,6 +97,10 @@ class RestartableReleaseAgent(SandboxTestAgent):
             await mcp.discover()
             try:
                 handle = await mcp.start(release_arguments(self.operation_id, self.agent_id, self.grant))
+            except NativeReleaseStopped:
+                with closing(connect(self.db)) as conn, conn:
+                    record(conn, self.operation_id, "mcp_release_denied_after_admission_stop")
+                raise
             except httpx.ReadTimeout:
                 with closing(connect(self.db)) as conn, conn:
                     record(conn, self.operation_id, "mcp_task_creation_reply_lost")
