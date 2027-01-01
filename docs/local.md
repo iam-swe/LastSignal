@@ -121,11 +121,11 @@ or build it with `uv build`. From the directory containing the wheel:
 
 ```bash
 uv venv --python 3.12 .lastsignal-venv
-uv pip install --python .lastsignal-venv/bin/python ./lastsignal-0.1.0-py3-none-any.whl
+uv pip install --python .lastsignal-venv/bin/python ./lastsignal-0.2.0-py3-none-any.whl
 .lastsignal-venv/bin/lastsignal-verify
 ```
 
-Use `'./lastsignal-0.1.0-py3-none-any.whl[aaif]'` as the install target for the
+Use `'./lastsignal-0.2.0-py3-none-any.whl[aaif]'` as the install target for the
 optional live stack. Install its [external runtimes](aaif.md#run-the-episode) and run
 `.lastsignal-venv/bin/lastsignal-aaif` or `.lastsignal-venv/bin/lastsignal-benchmark --live`.
 Installed commands can run outside the source tree. Use the locked source

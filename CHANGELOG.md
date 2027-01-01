@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+### Durable Stop across A2A and MCP Tasks
+
+- Stop delegated operations before the caller receives an MCP task ID.
+- Recover accepted tasks without dispatching the original operation again.
+- Preserve Stop decisions across controller and MCP owner restarts.
+- Compare MCP stream closure with durable Stop under retained delivery.
+- Exercise matched cancellation scenarios with Python and TypeScript MCP servers.
+- Verify task ownership and cancellation through federated agentgateway.
+- Reconcile lost replies and recover from destination outages.
+- Demonstrate matched canary promotion races and guarded rollback.
+- Strengthen Stop Receipts when effect timing or destination outcomes are unknown.
+- Include reproducible fault-injection experiments and supporting traces
+  across all ten AAIF projects.
+
 ## 0.1.0
 
 - Reproduce a simulated release committing after the controller stops. Trace the
