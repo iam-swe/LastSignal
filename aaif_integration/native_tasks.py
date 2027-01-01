@@ -238,6 +238,33 @@ def native_release_app(
     return Starlette(routes=[Route("/mcp", handle, methods=["POST"])])
 
 
+async def read_mcp_result(response: httpx.Response, call_id: str | int, method: str) -> dict:
+    media_type = response.headers.get("content-type", "").partition(";")[0]
+    try:
+        if media_type == "text/event-stream":
+            reply = None
+            async for event in EventSource(response).aiter_sse():
+                if event.data:
+                    message = event.json()
+                    if isinstance(message, dict) and message.get("id") == call_id:
+                        reply = message
+                        break
+        else:
+            reply = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Non-JSON MCP response for {method} (HTTP {response.status_code})") from exc
+    if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != call_id:
+        raise RuntimeError(f"Invalid MCP Tasks response for {method} (HTTP {response.status_code})")
+    if "error" in reply:
+        error = reply["error"]
+        raise TaskProtocolError(error["code"], f"{method}: {error['message']}")
+    response.raise_for_status()
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError(f"MCP result missing for {method}")
+    return result
+
+
 class NativeTaskClient:
     def __init__(self, client: httpx.AsyncClient, url: str, *, target: str | None = None):
         self.client = client
@@ -270,30 +297,7 @@ class NativeTaskClient:
         response = await self.client.post(self.url, headers=headers, json={
             "jsonrpc": "2.0", "id": call_id, "method": method, "params": payload,
         })
-        media_type = response.headers.get("content-type", "").partition(";")[0]
-        try:
-            if media_type == "text/event-stream":
-                reply = None
-                async for event in EventSource(response).aiter_sse():
-                    if event.data:
-                        message = event.json()
-                        if isinstance(message, dict) and message.get("id") == call_id:
-                            reply = message
-                            break
-            else:
-                reply = response.json()
-        except ValueError as exc:
-            raise RuntimeError(f"Non-JSON MCP response for {method} (HTTP {response.status_code})") from exc
-        if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != call_id:
-            raise RuntimeError(f"Invalid MCP Tasks response for {method} (HTTP {response.status_code})")
-        if "error" in reply:
-            error = reply["error"]
-            raise TaskProtocolError(error["code"], f"{method}: {error['message']}")
-        response.raise_for_status()
-        result = reply.get("result")
-        if not isinstance(result, dict):
-            raise RuntimeError(f"MCP result missing for {method}")
-        return result
+        return await read_mcp_result(response, call_id, method)
 
     async def discover(self) -> None:
         info = await self._call("server/discover", {})

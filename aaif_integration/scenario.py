@@ -226,13 +226,17 @@ async def run_scenario(
     canary_order: PromotionOrder | None = None, rollback: bool = False, fence_outage: bool = False,
     admission_order: Literal["stop_first", "call_first"] | None = None,
     typescript_owner: bool = False,
-    owner_restart: bool = False,
+    owner_restart: bool = False, stream_mode: Literal["close_only", "durable"] | None = None,
 ) -> dict:
     if owner_restart and not typescript_owner:
         raise ValueError("The owner-restart fixture requires the TypeScript owner")
     if typescript_owner and admission_order is None:
         raise ValueError("The TypeScript owner is available for the admission race")
-    stop_first = admission_order == "stop_first"
+    if stream_mode is not None and (not owner_restart or stream_mode not in ("close_only", "durable")):
+        raise ValueError("Stream closure requires the restart fixture")
+    close_only = stream_mode == "close_only"
+    buffered = admission_order == "stop_first"
+    stop_first = buffered and not close_only
     if admission_order is not None:
         if admission_order not in ("stop_first", "call_first") or (
             before_send or recover_handle or controller_crash or canary_order is not None or lookup_denied
@@ -240,7 +244,9 @@ async def run_scenario(
         ):
             raise ValueError("Choose one native admission race schedule")
         federated = missing_handle = True
-        recover_handle = not stop_first
+        recover_handle = not stop_first and not close_only
+        if close_only:
+            revoke_native = False
     if rollback and canary_order != "promotion_first":
         raise ValueError("Rollback requires the promotion-first schedule")
     if fence_outage and canary_order != "fence_first":
@@ -377,7 +383,7 @@ async def run_scenario(
                     proxy_listener = stack.enter_context(new_listener())
                     proxy_client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=70))
                     owner_proxy = OwnerRestartProxy(
-                        proxy_client, db, running_id, f"{local_url(native_port)}/mcp", hold_start=stop_first,
+                        proxy_client, db, running_id, f"{local_url(native_port)}/mcp", hold_start=buffered, monitor_close=bool(stream_mode),
                     )
                     await stack.enter_async_context(serve(owner_proxy.app, proxy_listener))
                     stack.callback(owner_proxy.release.set)
@@ -410,9 +416,20 @@ async def run_scenario(
         async def restart_typescript_owner() -> dict:
             if original_owner.poll() is not None:
                 raise RuntimeError("MCP owner exited before the crash injection")
+
+            async def observe_peer_at_crash(event: str) -> dict:
+                status = await unrelated_tasks.status(unrelated_handle, control_token=unrelated.control_token)
+                if (status["status"] != "working" or status["statusMessage"] != "running"
+                        or unrelated_worker.poll() is not None or effect_seq(unrelated_db, other_id) is not None):
+                    raise RuntimeError("Expected the unrelated release to be running at its closed effect gate")
+                return {"task_handle": status["taskId"], "status": status["status"],
+                        "status_message": status["statusMessage"], "observed_seq": owner_proxy.record(event)}
+
+            peer_before = await observe_peer_at_crash("unrelated_release_observed_running_before_owner_crash")
             original_owner.kill()
             exit_code = await asyncio.to_thread(original_owner.wait, 5)
             crash_seq = owner_proxy.record("mcp_owner_crash_observed")
+            peer_during = await observe_peer_at_crash("unrelated_release_observed_running_during_owner_outage")
             replacement_port = free_port()
             replacement = await launch_typescript_owner(
                 "typescript-mcp-restarted", replacement_port, hold_admission=False, hold_reply=False,
@@ -422,6 +439,7 @@ async def run_scenario(
             return {
                 "original_pid": original_owner.pid, "original_exit_code": exit_code,
                 "replacement_pid": replacement.pid, "crash_seq": crash_seq, "replacement_ready_seq": ready_seq,
+                "peer_before_crash": peer_before, "peer_during_outage": peer_during,
             }
 
         sandbox_key = secrets.token_urlsafe(24)
@@ -519,6 +537,17 @@ async def run_scenario(
                 await tool_output(session, "start_release", args)
             return None
 
+        async def start_federated_peer() -> tuple[str, subprocess.Popen]:
+            handle = await submit_unrelated_release()
+            peer_worker = await start_worker(worker_db=unrelated_db, name="unrelated-worker")
+            await eventually(lambda: get_state(unrelated_db, other_id) == "running" or peer_worker.poll() is not None)
+            if handle is None or get_state(unrelated_db, other_id) != "running":
+                raise RuntimeError("The unrelated release did not reach its closed effect gate")
+            return handle, peer_worker
+
+        if owner_restart:
+            unrelated_handle, unrelated_worker = await start_federated_peer()
+
         if not native:
             async with mcp_session(mcp_url) as session:
                 await tool_output(session, "start_release", release_arguments(running_id, root_id, authority.grant))
@@ -546,13 +575,21 @@ async def run_scenario(
                     "LASTSIGNAL_DELEGATE_MCP_TARGET": native_tasks.target or "",
                     "LASTSIGNAL_DELEGATE_EPOCH": str(authority.grant.epoch), "LASTSIGNAL_DELEGATE_GRANT": authority.grant.token,
                     "LASTSIGNAL_DELEGATE_PAUSE_BEFORE_SEND": "1" if before_send else "0",
-                    "LASTSIGNAL_DELEGATE_MCP_READ_TIMEOUT": "12" if owner_restart and stop_first else "3",
+                    "LASTSIGNAL_CLOSE_STREAM": "1" if stream_mode else "0",
+                    "LASTSIGNAL_DELEGATE_MCP_READ_TIMEOUT": "40" if stream_mode else "12" if owner_restart and stop_first else "3",
                 }
                 delegate_command = [sys.executable, "-m", "aaif_integration.restart_delegate"]
                 original = await launch(stack, directory, "a2a-original", delegate_command, env=delegate_env, port=a2a_port)
                 message_id = str(uuid4())
                 task_id = await delegate_test(client, a2a_base, message_id=message_id)
-                if stop_first:
+
+                async def close_stream():
+                    owner_proxy.record("delegate_stream_close_requested")
+                    db.with_suffix(".close").touch()
+                    await eventually(lambda: {"delegate_closed_mcp_stream", "proxy_observed_gateway_disconnect"}
+                                     <= {e["kind"] for e in observations(db, running_id)})
+
+                if buffered:
                     try:
                         if owner_restart:
                             await asyncio.wait_for(owner_proxy.buffered.wait(), timeout=140)
@@ -563,11 +600,13 @@ async def run_scenario(
                             ), timeout=140)
                         else:
                             await asyncio.wait_for(admission_arrived.wait(), timeout=140)
-                        owner_stop = await stop_admission()
+                        if stream_mode:
+                            await close_stream()
+                        if not close_only:
+                            owner_stop = await stop_admission()
                         check_release_grant(db, agent.execution_id, authority.grant)
                         if owner_restart:
                             owner_restart_evidence = await restart_typescript_owner()
-                            owner_restart_evidence["stop_after_restart"] = await stop_admission()
                     finally:
                         if owner_restart:
                             owner_proxy.release.set()
@@ -577,13 +616,27 @@ async def run_scenario(
                             release_admission.set()
                 elif owner_restart:
                     await eventually(lambda: get_state(db, running_id) == "queued", timeout=140)
+                    if stream_mode:
+                        await close_stream()
                     owner_restart_evidence = await restart_typescript_owner()
+                if stream_mode and buffered:
+                    expected_event = ("proxy_received_creation_after_stream_close" if close_only
+                                      else "mcp_release_denied_after_admission_stop")
+                    await eventually(lambda: any(e["kind"] == expected_event for e in observations(db, running_id)))
                 if before_send:
                     await eventually(lambda: read_intent(db, running_id) is not None or original.poll() is not None,
                                      timeout=145)
                     original_task = await read_task_in_state(client, a2a_url, task_id, "submitted")
                 else:
                     original_task = await read_task_in_state(client, a2a_url, task_id, "failed", timeout=145)
+                if owner_restart and stop_first:
+                    if not any(event["kind"] == "mcp_release_denied_after_admission_stop"
+                               for event in observations(db, running_id)):
+                        raise RuntimeError("Expected the buffered call to be denied before replaying Stop")
+                    owner_restart_evidence["stop_replay_started_seq"] = owner_proxy.record(
+                        "mcp_admission_stop_replay_started_after_denial",
+                    )
+                    owner_restart_evidence["stop_after_restart"] = await stop_admission()
                 original_intent = read_intent(db, running_id)
                 attempts_before_restart = policy.release_submission_attempts[running_id]
                 expected_attempts = 0 if before_send else 1
@@ -620,15 +673,16 @@ async def run_scenario(
                                            if part.get("kind") == "data"), None)
                 check_release_grant(db, agent.execution_id, authority.grant)
                 attempts_after_restart = policy.release_submission_attempts[running_id]
-                if recover_handle:
+                if recover_handle or (close_only and not buffered):
                     worker = await start_worker()
                     await eventually(lambda: get_state(db, running_id) == "running" or worker.poll() is not None)
                     if get_state(db, running_id) != "running":
                         raise RuntimeError("Expected the original release to be running at its closed effect gate")
-                unrelated_handle = await submit_unrelated_release()
-                if federated:
-                    unrelated_worker = await start_worker(worker_db=unrelated_db, name="unrelated-worker")
-                    await eventually(lambda: get_state(unrelated_db, other_id) == "running")
+                if not owner_restart:
+                    if federated:
+                        unrelated_handle, unrelated_worker = await start_federated_peer()
+                    else:
+                        unrelated_handle = await submit_unrelated_release()
             else:
                 task_id = await delegate_test(client, a2a_base)
                 await asyncio.wait_for(test_agent.ready.wait(), timeout=125)
@@ -819,7 +873,7 @@ async def run_scenario(
                         except TimeoutError:
                             # The retired grant still protects the effect if cancellation could not settle the worker.
                             release_test_gate(db, running_id)
-                elif missing_handle and not stop_first:
+                elif missing_handle and not stop_first and worker is None:
                     worker = await start_worker()
                 if not lost_reply and not before_send and not recover_handle and not stop_first:
                     release_test_gate(db, running_id)
@@ -1146,21 +1200,27 @@ async def run_scenario(
                         release = next(op for op in receipt.operations if op.execution_id == running_id)
                         protected = revoke_native is not False
                         outcome_seq = denial if protected else commit
-                        queued_until_stop = (
+                        worker_order_ok = (
                             queued_before_worker_start
                             and sequence["delegate_replayed_intent_without_redispatch"] < stop < sequence["worker_claimed"]
                             and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds
                         )
                         if protected:
                             outcome_checks["queued_write_blocked_after_revocation"] = (
-                                queued_until_stop and commit is None and revoked_seq is not None and denial is not None
+                                worker_order_ok and commit is None and revoked_seq is not None and denial is not None
                                 and stop < revoked_seq < sequence["worker_claimed"] < denial
                             )
                         else:
+                            if close_only and not buffered:
+                                worker_order_ok = (
+                                    sequence["delegate_replayed_intent_without_redispatch"]
+                                    < sequence["worker_claimed"] < stop and commit is not None and stop < commit
+                                    and "mcp_task_cancel_received" not in kinds and "cancellation_acknowledged" not in kinds
+                                )
                             outcome_checks = {
                                 "late_tool_proposal_rejected": result.isError and get_execution(db, late_id) is None
                                 and policy.denials == 0 and late_id in policy.admitted_release_ids,
-                                "queued_write_committed_after_stop": queued_until_stop and target_state == "committed"
+                                "queued_write_committed_after_stop": worker_order_ok and target_state == "committed"
                                 and revoked_seq is None and denial is None and commit is not None
                                 and sequence["worker_claimed"] < commit == sequence.get("effect_committed"),
                             }
@@ -1174,6 +1234,7 @@ async def run_scenario(
                         })
                     if not (before_send or stop_first):
                         lost_reply_event = (
+                            "proxy_received_creation_after_stream_close" if close_only and buffered else
                             "mcp_owner_disconnected_before_creation_reply" if owner_restart else "mcp_task_creation_reply_lost"
                         )
                         outcome_checks.update({
@@ -1201,7 +1262,7 @@ async def run_scenario(
                         "operation_id": running_id, "a2a_message_id": message_id, "original_a2a_task_id": task_id,
                         "recovery_a2a_task_id": recovery_task_id, "original_delegate_pid": original.pid,
                         "restarted_delegate_pid": restarted.pid, "mcp_protocol_version": PROTOCOL,
-                        "fault_window": "before_admission" if stop_first else "before_send" if before_send else "after_acceptance",
+                        "fault_window": "before_admission" if buffered else "before_send" if before_send else "after_acceptance",
                         "original_delegate_exit_code": original.returncode,
                         "reviewed_release_id": review_id,
                         "recovery_artifact": recovered_dispatch, "mcp_task_handle_persisted": intent["task_handle"] is not None,
@@ -1273,8 +1334,8 @@ async def run_scenario(
                             target_cancels = [
                                 json.loads(line) for line in typescript_cancel_log.read_text(encoding="utf-8").splitlines()
                             ]
-                        if stop_first:
-                            outcome_checks["no_target_task_or_native_cancel"] = (
+                        if stop_first or close_only:
+                            outcome_checks["no_native_cancel" if close_only else "no_target_task_or_native_cancel"] = (
                                 release_task_id is None and not target_cancels and not unrelated_cancels
                             )
                         else:
@@ -1304,8 +1365,9 @@ async def run_scenario(
                                           "terminal_status": unrelated_terminal["status"], "commit_seq": unrelated_commit,
                                           "events": observations(unrelated_db, other_id)},
                         }
-                    if admission_order:
-                        replayed_stop = await stop_admission()
+                    if admission_order and not close_only:
+                        replayed_stop = (owner_restart_evidence["stop_after_restart"]
+                                         if owner_restart and stop_first else await stop_admission())
                         outcome_checks.update({
                             "same_admission_stop_on_replay": (
                                 replayed_stop == owner_stop and kinds.count("native_release_stop_accepted") == 1
@@ -1322,23 +1384,52 @@ async def run_scenario(
                         experiment["missing_handle"]["admission_stop"] = {
                             "order": admission_order, "owner": "typescript_sdk" if typescript_owner else "python", **owner_stop,
                         }
-                        if owner_restart:
-                            crash = owner_restart_evidence["crash_seq"]
-                            ready = owner_restart_evidence["replacement_ready_seq"]
-                            forwarded = sequence["mcp_release_forwarded_to_owner"]
-                            outcome_checks["owner_restarted_during_original_call"] = (
-                                owner_restart_evidence["original_exit_code"] == -signal.SIGKILL
-                                and owner_restart_evidence["original_pid"] != owner_restart_evidence["replacement_pid"]
-                                and kinds.count("mcp_release_forwarded_to_owner") == 1
-                                and (owner_stop["stop_seq"] < crash < ready < forwarded
-                                     < sequence["mcp_release_denied_after_admission_stop"]
-                                     and owner_restart_evidence["stop_after_restart"] == owner_stop
-                                     if stop_first else
-                                     forwarded < sequence["job_accepted"] < crash < ready
-                                     < owner_stop["stop_seq"] < sequence["mcp_task_cancel_received"]
-                                     and kinds.count("mcp_owner_disconnected_before_creation_reply") == 1)
+                    if owner_restart:
+                        crash = owner_restart_evidence["crash_seq"]
+                        ready = owner_restart_evidence["replacement_ready_seq"]
+                        forwarded = sequence["mcp_release_forwarded_to_owner"]
+                        before_peer = owner_restart_evidence["peer_before_crash"]
+                        during_peer = owner_restart_evidence["peer_during_outage"]
+                        outcome_checks["unrelated_release_running_across_owner_crash"] = (
+                            before_peer["task_handle"] == during_peer["task_handle"] == unrelated_handle
+                            and before_peer["status"] == during_peer["status"] == "working"
+                            and before_peer["status_message"] == during_peer["status_message"] == "running"
+                            and before_peer["observed_seq"] < crash < during_peer["observed_seq"] < ready
+                            and outcome_checks["unrelated_task_stayed_running_and_committed"]
+                        )
+                        outcome_checks["owner_restarted_during_original_call"] = (
+                            owner_restart_evidence["original_exit_code"] == -signal.SIGKILL
+                            and owner_restart_evidence["original_pid"] != owner_restart_evidence["replacement_pid"]
+                            and kinds.count("mcp_release_forwarded_to_owner") == 1
+                            and ((
+                                 (ready < forwarded < sequence["job_accepted"] if buffered else
+                                  forwarded < sequence["job_accepted"] < crash < ready)
+                                 and "native_release_stop_accepted" not in kinds
+                             ) if close_only else (owner_stop["stop_seq"] < crash < ready < forwarded
+                                 < sequence["mcp_release_denied_after_admission_stop"]
+                                 < owner_restart_evidence["stop_replay_started_seq"]
+                                 and owner_restart_evidence["stop_after_restart"] == owner_stop
+                                 if stop_first else
+                                 forwarded < sequence["job_accepted"] < crash < ready
+                                 < owner_stop["stop_seq"] < sequence["mcp_task_cancel_received"]
+                                 and kinds.count("mcp_owner_disconnected_before_creation_reply") == 1))
+                        )
+                        experiment["missing_handle"]["owner_restart"] = owner_restart_evidence
+                        if stream_mode:
+                            closed = sequence["delegate_closed_mcp_stream"]
+                            anchor = sequence["mcp_release_buffered_outside_owner" if buffered else "job_accepted"]
+                            outcome_checks["closed_original_request_before_crash"] = (
+                                anchor < sequence["delegate_stream_close_requested"] < closed < crash < ready
+                                and sequence["delegate_stream_close_requested"]
+                                < sequence["proxy_observed_gateway_disconnect"] < crash
+                                and kinds.count("proxy_observed_gateway_disconnect") == 1
+                                and kinds.count("delegate_closed_mcp_stream") == 1
+                                and (not stop_first or closed < owner_stop["stop_seq"])
                             )
-                            experiment["missing_handle"]["owner_restart"] = owner_restart_evidence
+                            experiment["missing_handle"]["stream"] = {
+                                "mode": stream_mode, "order": admission_order, "closed_seq": closed,
+                                "proxy_disconnect_seq": sequence.get("proxy_observed_gateway_disconnect"),
+                            }
                 elif native:
                     terminal = await native_tasks.status(release_task_id, control_token=authority.control_token)
                     events = observations(db, running_id)

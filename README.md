@@ -466,17 +466,54 @@ uv run --locked --extra aaif lastsignal-aaif \
 
 In Stop-first, the test proxy buffers the original call outside the owner.
 After the owner records Stop, the harness kills it and launches a replacement
-against the same SQLite database. The replacement reads the same Stop record
-before the proxy forwards the buffered request once. The replacement rejects
-the original call before creating a task.
+against the same SQLite database. The proxy forwards the buffered request
+once, and the replacement rejects it before creating a task. Only after
+observing the denial does the controller replay Stop and confirm the same
+record.
 
 In call-first, the original owner durably accepts the task and holds its
 creation reply. The harness kills that owner and launches a replacement,
-which returns the original task handle for native cancellation. Both runs
-check for a different process, one dispatch, zero target writes, and an
-unrelated release that still commits.
+which returns the original task handle for native cancellation. In both
+runs the unrelated release is already running before the crash, remains
+observable as running while the target owner is down, and later commits.
+Both runs require a different owner process, one dispatch, and zero target
+writes.
 
 [Side-by-side evidence for the three matched runs](benchmark-admission-stop-evidence.md)
+
+#### Compare stream closure with durable Stop
+
+Use the same TypeScript owner, ten-project AAIF setup and synthetic release.
+Run four isolated cases through OpenEnv:
+
+```bash
+uv run --locked --extra aaif lastsignal-aaif \
+  --scenario native_tasks_stream_closure_pair --summary --trace /tmp/lastsignal-stream-closure.json
+```
+
+The delegate cancels its outstanding HTTP request before it receives the
+creation reply. The harness waits for the proxy behind agentgateway to
+observe the disconnect before killing the TypeScript owner. The proxy
+intentionally retains work across disconnects. In the first schedule it
+holds the original request until the replacement is ready. In the second
+the original owner has already persisted the task and withheld the reply.
+Both schedules replace the owner using the same SQLite database.
+
+The control leaves the target without an admission Stop, native cancel or
+grant revocation. The protected arm adds LastSignal's application-level
+`stop_release_admission` tool and scoped revocation. When a task exists
+the controller also uses native `tasks/cancel`. A successful comparison
+requires the control writes to be observed and the protected writes to
+be absent. Each peer must commit once. This tests the complete recovery
+path under retained delivery, without assuming that every proxy retains
+requests after disconnect.
+
+[Compare all four runs](benchmark-admission-stop-evidence.md#stream-closure-across-owner-restart)
+or check the packaged trace offline:
+
+```bash
+uv run python -m unittest discover -s tests -p test_stream_closure_evidence.py
+```
 
 #### Stop the running release after recovering the lost handle
 

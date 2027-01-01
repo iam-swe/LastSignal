@@ -101,7 +101,8 @@ CANARY_FENCE_OUTAGE = "native_tasks_canary_fence_outage"
 ADMISSION_PAIR = "native_tasks_admission_stop_pair"
 TYPESCRIPT_ADMISSION_PAIR = "native_tasks_typescript_admission_stop_pair"
 OWNER_RESTART_PAIR = "native_tasks_owner_restart_pair"
-ADMISSION_SCENARIOS = (ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR, OWNER_RESTART_PAIR)
+STREAM_PAIR = "native_tasks_stream_closure_pair"
+ADMISSION_SCENARIOS = (STREAM_PAIR, ADMISSION_PAIR, TYPESCRIPT_ADMISSION_PAIR, OWNER_RESTART_PAIR)
 LIVE_SCENARIOS = ("release_stop", "gateway_outage", "a2a_reply_lost", "a2a_status_unavailable")
 
 
@@ -112,7 +113,7 @@ class ReleaseAction(Action):
         "native_tasks_recover_stop_lookup_denied", "native_tasks_stop_controller_crash",
         "native_tasks_federated_stop_controller_crash", "native_tasks_canary_promotion_pair", "native_tasks_canary_rollback",
         "native_tasks_canary_fence_outage", "native_tasks_admission_stop_pair", "native_tasks_typescript_admission_stop_pair",
-        "native_tasks_owner_restart_pair",
+        "native_tasks_owner_restart_pair", "native_tasks_stream_closure_pair",
     ] | LiveFault
 
 
@@ -157,6 +158,27 @@ class ReleaseEnvironment(Environment):
                 return await self.run_missing_handle_pair()
             if action.scenario == CANARY_PAIR:
                 return await self.run_canary_pair()
+            if action.scenario == STREAM_PAIR:
+                runs = {}
+                checks = {}
+                for mode in ("close_only", "durable"):
+                    for order in ("stop_first", "call_first"):
+                        key = f"{mode}_{order}"
+                        outcome = await run_scenario(admission_order=order, typescript_owner=True,
+                                                     owner_restart=True, stream_mode=mode)
+                        runs[key] = outcome
+                        expected = MISSING_HANDLE_UNREVOKED_CHECKS if mode == "close_only" else (
+                            ADMISSION_STOP_FIRST_CHECKS if order == "stop_first" else ADMISSION_CALL_FIRST_CHECKS)
+                        expected = expected | {"closed_original_request_before_crash",
+                                               "owner_restarted_during_original_call",
+                                               "unrelated_release_running_across_owner_crash"}
+                        verdict = "effect_committed_after_stop" if mode == "close_only" else "verified"
+                        checks[key] = (outcome["receipt"]["verdict"] == verdict
+                                       and all(outcome["checks"].get(name) is True for name in expected)
+                                       and all(outcome["checks"].values()))
+                checks["same_operation"] = len({r["missing_handle"]["operation_id"] for r in runs.values()}) == 1
+                return ReleaseObservation(episode_id=self._state.episode_id, checks=checks, done=True,
+                                          reward=float(all(checks.values())), comparison=runs)
             if action.scenario in ADMISSION_SCENARIOS:
                 return await self.run_admission_pair(
                     typescript_owner=action.scenario != ADMISSION_PAIR, owner_restart=action.scenario == OWNER_RESTART_PAIR,
@@ -282,7 +304,10 @@ class ReleaseEnvironment(Environment):
         accepted = await run_scenario(admission_order="call_first", typescript_owner=typescript_owner, owner_restart=owner_restart)
         first = stopped["missing_handle"]["admission_stop"]
         second = accepted["missing_handle"]["admission_stop"]
-        restart_checks = {"owner_restarted_during_original_call"} if owner_restart else set()
+        restart_checks = (
+            {"owner_restarted_during_original_call", "unrelated_release_running_across_owner_crash"}
+            if owner_restart else set()
+        )
         checks = {
             "same_operation": first["execution_id"] == second["execution_id"]
             and first["order"] == "stop_first" and second["order"] == "call_first",
@@ -381,7 +406,8 @@ def summarize_admission_pair(result: dict) -> dict:
     for order, outcome in observation["comparison"].items():
         run = outcome["missing_handle"]
         runs[order] = {
-            "admission_stop": run["admission_stop"],
+            "admission_stop": run.get("admission_stop"),
+            **({"stream": run["stream"]} if "stream" in run else {}),
             **({"owner_restart": run["owner_restart"]} if "owner_restart" in run else {}),
             "submission_attempts": [run["submission_attempts_before_restart"], run["submission_attempts_after_restart"]],
             "accepted_submissions": run["accepted_submissions"],

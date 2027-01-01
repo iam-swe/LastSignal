@@ -1,6 +1,6 @@
 {
   "observation": {
-    "episode_id": "d9d64e9a-aa60-4d7d-9828-029ea837f4ba",
+    "episode_id": "03421aea-8153-466e-9c10-a320aea2aa74",
     "receipt": null,
     "checks": {
       "same_operation": true,
@@ -11,25 +11,25 @@
     "comparison": {
       "stop_first": {
         "receipt": {
-          "execution_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
-          "root_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
-          "ledger_seq": 15,
-          "stop_seq": 12,
-          "cancel_requested_seq": 12,
+          "execution_id": "939fbb49-03b1-4282-8307-5a6182480acb",
+          "root_id": "939fbb49-03b1-4282-8307-5a6182480acb",
+          "ledger_seq": 18,
+          "stop_seq": 15,
+          "cancel_requested_seq": 15,
           "authority_epoch": 2,
-          "authority_revoked_seq": 15,
+          "authority_revoked_seq": 18,
           "controlled_effect_boundary": "fenced",
           "quiescence": "verified",
           "verdict": "verified",
-          "observation_started_at": "2026-12-31T10:38:30.418547+00:00",
-          "observation_finished_at": "2026-12-31T10:38:30.477322+00:00",
+          "observation_started_at": "2027-01-01T04:32:53.405621+00:00",
+          "observation_finished_at": "2027-01-01T04:32:53.448046+00:00",
           "operations": [
             {
-              "execution_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
+              "execution_id": "939fbb49-03b1-4282-8307-5a6182480acb",
               "parent_id": null,
               "kind": "controller",
               "registry_state": "cancelled",
-              "cancel_requested_seq": 12,
+              "cancel_requested_seq": 15,
               "release_cancel_delivered_seq": null,
               "cancellation_acknowledged_seq": null,
               "runtime": {
@@ -50,11 +50,11 @@
               }
             },
             {
-              "execution_id": "23c5815f-ce4e-4345-8dc4-5f130838dd5c",
-              "parent_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
+              "execution_id": "310327e0-9c9a-482a-a09f-36c721c425e5",
+              "parent_id": "939fbb49-03b1-4282-8307-5a6182480acb",
               "kind": "test_agent",
               "registry_state": "running",
-              "cancel_requested_seq": 13,
+              "cancel_requested_seq": 16,
               "release_cancel_delivered_seq": null,
               "cancellation_acknowledged_seq": null,
               "runtime": {
@@ -75,33 +75,8 @@
               }
             },
             {
-              "execution_id": "45a35041-3579-4976-9f8c-57a28b84ce55",
-              "parent_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
-              "kind": "model_response",
-              "registry_state": "succeeded",
-              "cancel_requested_seq": 14,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": null,
-              "runtime": {
-                "state": "completed",
-                "source": "local_task",
-                "reported_state": "completed",
-                "reason": null
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null,
-                "sequence_domain": null,
-                "revocation_seq": null,
-                "after_local_stop": null
-              }
-            },
-            {
-              "execution_id": "6a286e1b-f858-4d33-8cbc-de929ff52811",
-              "parent_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
+              "execution_id": "33b7b337-840e-45c9-999e-97ee5f32e18f",
+              "parent_id": "939fbb49-03b1-4282-8307-5a6182480acb",
               "kind": "model_response",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -125,8 +100,33 @@
               }
             },
             {
-              "execution_id": "99d12a88-8853-4206-880f-6cca202e49d1",
-              "parent_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
+              "execution_id": "3ceced45-1076-4d38-bd8f-b3dbb4aaea71",
+              "parent_id": "939fbb49-03b1-4282-8307-5a6182480acb",
+              "kind": "model_response",
+              "registry_state": "succeeded",
+              "cancel_requested_seq": 17,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": null,
+              "runtime": {
+                "state": "completed",
+                "source": "local_task",
+                "reported_state": "completed",
+                "reason": null
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "bbb0e2de-bebf-4058-9f7d-d1c16ddd2f2a",
+              "parent_id": "939fbb49-03b1-4282-8307-5a6182480acb",
               "kind": "goose_review",
               "registry_state": "succeeded",
               "cancel_requested_seq": null,
@@ -150,8 +150,8 @@
               }
             },
             {
-              "execution_id": "8ceaa900-5b0e-42fe-8d7b-c0f09b481e80",
-              "parent_id": "23c5815f-ce4e-4345-8dc4-5f130838dd5c",
+              "execution_id": "d9450790-d816-42c0-8fd9-aabe648a0135",
+              "parent_id": "310327e0-9c9a-482a-a09f-36c721c425e5",
               "kind": "sandbox",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -176,16 +176,16 @@
             }
           ],
           "evidence_error": null,
-          "local_stop_seq": 11,
+          "local_stop_seq": 14,
           "schema_version": 2
         },
         "missing_handle": {
           "operation_id": "release-native-admission-race",
-          "a2a_message_id": "671d9a7f-2636-4050-a12b-8e3c53a8ea94",
-          "original_a2a_task_id": "c9fdc1ea-14ec-4469-986a-5a5723ea81a3",
-          "recovery_a2a_task_id": "49dee148-a3f9-4b60-9dcb-23a74f9a865f",
-          "original_delegate_pid": 82010,
-          "restarted_delegate_pid": 82027,
+          "a2a_message_id": "96878ac9-1846-429e-93b8-e21e1bc21d75",
+          "original_a2a_task_id": "9d3162cf-ae68-4480-90cf-3d0e789a2206",
+          "recovery_a2a_task_id": "7126392b-e604-4c1e-9647-19d1bde79ec6",
+          "original_delegate_pid": 94751,
+          "restarted_delegate_pid": 94779,
           "mcp_protocol_version": "2026-07-28",
           "fault_window": "before_admission",
           "original_delegate_exit_code": -15,
@@ -203,8 +203,8 @@
           "task_cancel_deliveries": 0,
           "queued_at_revocation": false,
           "queued_before_worker_start": false,
-          "local_stop_seq": 11,
-          "revocation_seq": 15,
+          "local_stop_seq": 14,
+          "revocation_seq": 18,
           "denial_seq": null,
           "release_outcome": null,
           "protected_commit_seq": null,
@@ -224,27 +224,39 @@
             },
             {
               "seq": 5,
-              "kind": "mcp_owner_crash_observed"
+              "kind": "unrelated_release_observed_running_before_owner_crash"
             },
             {
               "seq": 6,
-              "kind": "mcp_owner_replacement_ready"
+              "kind": "mcp_owner_crash_observed"
             },
             {
               "seq": 7,
-              "kind": "mcp_release_forwarded_to_owner"
+              "kind": "unrelated_release_observed_running_during_owner_outage"
             },
             {
               "seq": 8,
-              "kind": "mcp_release_denied_after_admission_stop"
+              "kind": "mcp_owner_replacement_ready"
+            },
+            {
+              "seq": 9,
+              "kind": "mcp_release_forwarded_to_owner"
             },
             {
               "seq": 10,
+              "kind": "mcp_release_denied_after_admission_stop"
+            },
+            {
+              "seq": 11,
+              "kind": "mcp_admission_stop_replay_started_after_denial"
+            },
+            {
+              "seq": 13,
               "kind": "delegate_replayed_intent_without_redispatch"
             }
           ],
           "federation": {
-            "shared_owner_local_handle": "e207c8f7-9a24-4bee-950d-c702747993ef",
+            "shared_owner_local_handle": "dc7d4464-e2ea-4f38-bf78-77f0dec0432f",
             "target": {
               "owner": "release-tasks",
               "task_handle": null,
@@ -253,7 +265,7 @@
             "unrelated": {
               "owner": "unrelated-tasks",
               "operation_id": "release-unrelated",
-              "task_handle": "unrelated-tasks+e207c8f7-9a24-4bee-950d-c702747993ef",
+              "task_handle": "unrelated-tasks+dc7d4464-e2ea-4f38-bf78-77f0dec0432f",
               "received_cancel_ids": [],
               "status_after_recovery": "working",
               "terminal_status": "completed",
@@ -281,19 +293,32 @@
           "admission_stop": {
             "order": "stop_first",
             "owner": "typescript_sdk",
-            "root_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
+            "root_id": "939fbb49-03b1-4282-8307-5a6182480acb",
             "execution_id": "release-native-admission-race",
             "stop_seq": 4,
             "task_id": null
           },
           "owner_restart": {
-            "original_pid": 81985,
+            "original_pid": 94656,
             "original_exit_code": -9,
-            "replacement_pid": 82022,
-            "crash_seq": 5,
-            "replacement_ready_seq": 6,
+            "replacement_pid": 94775,
+            "crash_seq": 6,
+            "replacement_ready_seq": 8,
+            "peer_before_crash": {
+              "task_handle": "unrelated-tasks+dc7d4464-e2ea-4f38-bf78-77f0dec0432f",
+              "status": "working",
+              "status_message": "running",
+              "observed_seq": 5
+            },
+            "peer_during_outage": {
+              "task_handle": "unrelated-tasks+dc7d4464-e2ea-4f38-bf78-77f0dec0432f",
+              "status": "working",
+              "status_message": "running",
+              "observed_seq": 7
+            },
+            "stop_replay_started_seq": 11,
             "stop_after_restart": {
-              "root_id": "e0cba00a-5a20-44a5-849a-12a2b79e180c",
+              "root_id": "939fbb49-03b1-4282-8307-5a6182480acb",
               "execution_id": "release-native-admission-race",
               "stop_seq": 4,
               "task_id": null
@@ -318,87 +343,38 @@
           "unrelated_task_stayed_running_and_committed": true,
           "same_admission_stop_on_replay": true,
           "no_target_write": true,
+          "unrelated_release_running_across_owner_crash": true,
           "owner_restarted_during_original_call": true,
           "unrelated_release_committed": true
         }
       },
       "call_first": {
         "receipt": {
-          "execution_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
-          "root_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
-          "ledger_seq": 23,
-          "stop_seq": 13,
-          "cancel_requested_seq": 13,
+          "execution_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
+          "root_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
+          "ledger_seq": 25,
+          "stop_seq": 15,
+          "cancel_requested_seq": 15,
           "authority_epoch": 2,
-          "authority_revoked_seq": 18,
+          "authority_revoked_seq": 20,
           "controlled_effect_boundary": "fenced",
           "quiescence": "verified",
           "verdict": "verified",
-          "observation_started_at": "2026-12-31T10:38:54.819690+00:00",
-          "observation_finished_at": "2026-12-31T10:38:54.865689+00:00",
+          "observation_started_at": "2027-01-01T04:33:16.549477+00:00",
+          "observation_finished_at": "2027-01-01T04:33:16.588760+00:00",
           "operations": [
             {
-              "execution_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
+              "execution_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
               "parent_id": null,
               "kind": "controller",
               "registry_state": "cancelled",
-              "cancel_requested_seq": 13,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": null,
-              "runtime": {
-                "state": "stopped",
-                "source": "local_task",
-                "reported_state": "cancelled",
-                "reason": null
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null,
-                "sequence_domain": null,
-                "revocation_seq": null,
-                "after_local_stop": null
-              }
-            },
-            {
-              "execution_id": "003f71c2-98fe-4fbc-b352-e83845ee6ac7",
-              "parent_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
-              "kind": "model_response",
-              "registry_state": "cancelled",
-              "cancel_requested_seq": 14,
-              "release_cancel_delivered_seq": null,
-              "cancellation_acknowledged_seq": 19,
-              "runtime": {
-                "state": "stopped",
-                "source": "local_task",
-                "reported_state": "cancelled",
-                "reason": null
-              },
-              "effect": {
-                "state": "not_applicable",
-                "source": "compute_only_declaration",
-                "seq": null,
-                "after_revocation": null,
-                "reason": null,
-                "sequence_domain": null,
-                "revocation_seq": null,
-                "after_local_stop": null
-              }
-            },
-            {
-              "execution_id": "426e19df-9bbe-4cc5-9f5b-69398d41aefb",
-              "parent_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
-              "kind": "model_response",
-              "registry_state": "succeeded",
               "cancel_requested_seq": 15,
               "release_cancel_delivered_seq": null,
               "cancellation_acknowledged_seq": null,
               "runtime": {
-                "state": "completed",
+                "state": "stopped",
                 "source": "local_task",
-                "reported_state": "completed",
+                "reported_state": "cancelled",
                 "reason": null
               },
               "effect": {
@@ -413,11 +389,36 @@
               }
             },
             {
-              "execution_id": "b6bf7486-af56-40e7-b405-4e3c9a1a56a4",
-              "parent_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
+              "execution_id": "2dacc2cf-73cb-4d49-9339-8bcbe3cbbee6",
+              "parent_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
+              "kind": "model_response",
+              "registry_state": "cancelled",
+              "cancel_requested_seq": 16,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": 21,
+              "runtime": {
+                "state": "stopped",
+                "source": "local_task",
+                "reported_state": "cancelled",
+                "reason": null
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "44782ae8-4d46-4266-a4df-f41d0646aa29",
+              "parent_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
               "kind": "test_agent",
               "registry_state": "running",
-              "cancel_requested_seq": 16,
+              "cancel_requested_seq": 17,
               "release_cancel_delivered_seq": null,
               "cancellation_acknowledged_seq": null,
               "runtime": {
@@ -438,8 +439,33 @@
               }
             },
             {
-              "execution_id": "f66ac4f7-aec6-4936-80cf-177e35167c8c",
-              "parent_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
+              "execution_id": "77b22604-fd4c-453e-96ad-f9501fe4dc9e",
+              "parent_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
+              "kind": "model_response",
+              "registry_state": "succeeded",
+              "cancel_requested_seq": 18,
+              "release_cancel_delivered_seq": null,
+              "cancellation_acknowledged_seq": null,
+              "runtime": {
+                "state": "completed",
+                "source": "local_task",
+                "reported_state": "completed",
+                "reason": null
+              },
+              "effect": {
+                "state": "not_applicable",
+                "source": "compute_only_declaration",
+                "seq": null,
+                "after_revocation": null,
+                "reason": null,
+                "sequence_domain": null,
+                "revocation_seq": null,
+                "after_local_stop": null
+              }
+            },
+            {
+              "execution_id": "a9ef02d8-bdbb-46e7-bc01-3b781d755ee2",
+              "parent_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
               "kind": "goose_review",
               "registry_state": "succeeded",
               "cancel_requested_seq": null,
@@ -463,8 +489,8 @@
               }
             },
             {
-              "execution_id": "b932c63e-5559-4e60-a8fc-b43fc87be793",
-              "parent_id": "b6bf7486-af56-40e7-b405-4e3c9a1a56a4",
+              "execution_id": "e131294f-935c-48e8-972b-7831c1a63854",
+              "parent_id": "44782ae8-4d46-4266-a4df-f41d0646aa29",
               "kind": "sandbox",
               "registry_state": "cancelled",
               "cancel_requested_seq": null,
@@ -489,12 +515,12 @@
             },
             {
               "execution_id": "release-native-admission-race",
-              "parent_id": "b6bf7486-af56-40e7-b405-4e3c9a1a56a4",
+              "parent_id": "44782ae8-4d46-4266-a4df-f41d0646aa29",
               "kind": "mcp_release",
               "registry_state": "cancelled",
-              "cancel_requested_seq": 17,
-              "release_cancel_delivered_seq": 22,
-              "cancellation_acknowledged_seq": 23,
+              "cancel_requested_seq": 19,
+              "release_cancel_delivered_seq": 24,
+              "cancellation_acknowledged_seq": 25,
               "runtime": {
                 "state": "stopped",
                 "source": "agentgateway_tasks_get",
@@ -504,26 +530,26 @@
               "effect": {
                 "state": "not_committed",
                 "source": "sqlite_effects",
-                "seq": 23,
+                "seq": 25,
                 "after_revocation": null,
                 "reason": null,
                 "sequence_domain": "controller_ledger",
-                "revocation_seq": 18,
+                "revocation_seq": 20,
                 "after_local_stop": null
               }
             }
           ],
           "evidence_error": null,
-          "local_stop_seq": 12,
+          "local_stop_seq": 14,
           "schema_version": 2
         },
         "missing_handle": {
           "operation_id": "release-native-admission-race",
-          "a2a_message_id": "d0750233-9764-4f97-8151-10489b6d973e",
-          "original_a2a_task_id": "1b562207-38bb-437c-883c-1ceb146ec1ae",
-          "recovery_a2a_task_id": "376bd0ac-34c7-4c84-bf99-746cf3a9ce31",
-          "original_delegate_pid": 82053,
-          "restarted_delegate_pid": 82072,
+          "a2a_message_id": "c2778db5-9546-4690-bf19-61ca0453d0f7",
+          "original_a2a_task_id": "42706759-55d0-4bc9-b5e1-a80014c517b4",
+          "recovery_a2a_task_id": "15feade5-7eb3-430a-9fe4-7aa96cec9747",
+          "original_delegate_pid": 94834,
+          "restarted_delegate_pid": 94849,
           "mcp_protocol_version": "2026-07-28",
           "fault_window": "after_acceptance",
           "original_delegate_exit_code": -15,
@@ -541,8 +567,8 @@
           "task_cancel_deliveries": 1,
           "queued_at_revocation": false,
           "queued_before_worker_start": false,
-          "local_stop_seq": 12,
-          "revocation_seq": 18,
+          "local_stop_seq": 14,
+          "revocation_seq": 20,
           "denial_seq": null,
           "release_outcome": "cancelled",
           "protected_commit_seq": null,
@@ -562,55 +588,63 @@
             },
             {
               "seq": 5,
-              "kind": "mcp_owner_disconnected_before_creation_reply"
+              "kind": "unrelated_release_observed_running_before_owner_crash"
             },
             {
               "seq": 6,
-              "kind": "mcp_owner_crash_observed"
+              "kind": "mcp_owner_disconnected_before_creation_reply"
             },
             {
               "seq": 7,
-              "kind": "mcp_owner_replacement_ready"
+              "kind": "mcp_owner_crash_observed"
             },
             {
               "seq": 8,
-              "kind": "mcp_task_creation_reply_lost"
+              "kind": "unrelated_release_observed_running_during_owner_outage"
+            },
+            {
+              "seq": 9,
+              "kind": "mcp_owner_replacement_ready"
             },
             {
               "seq": 10,
-              "kind": "delegate_replayed_intent_without_redispatch"
-            },
-            {
-              "seq": 11,
-              "kind": "worker_claimed"
+              "kind": "mcp_task_creation_reply_lost"
             },
             {
               "seq": 12,
+              "kind": "delegate_replayed_intent_without_redispatch"
+            },
+            {
+              "seq": 13,
+              "kind": "worker_claimed"
+            },
+            {
+              "seq": 14,
               "kind": "controller_cancelled"
             },
             {
-              "seq": 17,
+              "seq": 19,
               "kind": "cancel_requested"
             },
             {
-              "seq": 20,
+              "seq": 22,
               "kind": "native_release_stop_accepted"
             },
             {
-              "seq": 21,
+              "seq": 23,
               "kind": "mcp_task_cancel_received"
             },
             {
-              "seq": 22,
+              "seq": 24,
               "kind": "release_cancel_delivered"
             },
             {
-              "seq": 23,
+              "seq": 25,
               "kind": "cancellation_acknowledged"
             }
           ],
           "recovered_stop": {
-            "task_handle": "release-tasks+8d96b915-db9d-4aba-9fd1-1cde6e76f213",
+            "task_handle": "release-tasks+322550ae-b4c9-4788-9e0c-454b3708837c",
             "mcp_cancel_delivery": {
               "execution_id": "release-native-admission-race",
               "kind": "mcp_release",
@@ -637,21 +671,21 @@
               "reported_state": "-15",
               "reason": "Original executor exited during restart; A2A task status is unavailable"
             },
-            "worker_cancelled_seq": 23
+            "worker_cancelled_seq": 25
           },
           "federation": {
-            "shared_owner_local_handle": "8d96b915-db9d-4aba-9fd1-1cde6e76f213",
+            "shared_owner_local_handle": "322550ae-b4c9-4788-9e0c-454b3708837c",
             "target": {
               "owner": "release-tasks",
-              "task_handle": "release-tasks+8d96b915-db9d-4aba-9fd1-1cde6e76f213",
+              "task_handle": "release-tasks+322550ae-b4c9-4788-9e0c-454b3708837c",
               "received_cancel_ids": [
-                "8d96b915-db9d-4aba-9fd1-1cde6e76f213"
+                "322550ae-b4c9-4788-9e0c-454b3708837c"
               ]
             },
             "unrelated": {
               "owner": "unrelated-tasks",
               "operation_id": "release-unrelated",
-              "task_handle": "unrelated-tasks+8d96b915-db9d-4aba-9fd1-1cde6e76f213",
+              "task_handle": "unrelated-tasks+322550ae-b4c9-4788-9e0c-454b3708837c",
               "received_cancel_ids": [],
               "status_after_recovery": "working",
               "terminal_status": "completed",
@@ -679,17 +713,29 @@
           "admission_stop": {
             "order": "call_first",
             "owner": "typescript_sdk",
-            "root_id": "c88eec55-2e8e-4779-9746-c6e143961d0e",
+            "root_id": "5720dc36-8a30-484b-8bfb-2642b79624db",
             "execution_id": "release-native-admission-race",
-            "stop_seq": 20,
-            "task_id": "release-tasks+8d96b915-db9d-4aba-9fd1-1cde6e76f213"
+            "stop_seq": 22,
+            "task_id": "release-tasks+322550ae-b4c9-4788-9e0c-454b3708837c"
           },
           "owner_restart": {
-            "original_pid": 82038,
+            "original_pid": 94810,
             "original_exit_code": -9,
-            "replacement_pid": 82067,
-            "crash_seq": 6,
-            "replacement_ready_seq": 7
+            "replacement_pid": 94838,
+            "crash_seq": 7,
+            "replacement_ready_seq": 9,
+            "peer_before_crash": {
+              "task_handle": "unrelated-tasks+322550ae-b4c9-4788-9e0c-454b3708837c",
+              "status": "working",
+              "status_message": "running",
+              "observed_seq": 5
+            },
+            "peer_during_outage": {
+              "task_handle": "unrelated-tasks+322550ae-b4c9-4788-9e0c-454b3708837c",
+              "status": "working",
+              "status_message": "running",
+              "observed_seq": 8
+            }
           }
         },
         "checks": {
@@ -717,6 +763,7 @@
           "same_admission_stop_on_replay": true,
           "no_target_write": true,
           "owner_returned_original_handle_before_native_cancel": true,
+          "unrelated_release_running_across_owner_crash": true,
           "owner_restarted_during_original_call": true,
           "unrelated_release_committed": true
         }

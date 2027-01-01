@@ -97,7 +97,23 @@ class RestartableReleaseAgent(SandboxTestAgent):
             mcp = NativeTaskClient(client, self.mcp_url, target=self.mcp_target)
             await mcp.discover()
             try:
-                handle = await mcp.start(release_arguments(self.operation_id, self.agent_id, self.grant))
+                args = release_arguments(self.operation_id, self.agent_id, self.grant)
+                if os.environ.get("LASTSIGNAL_CLOSE_STREAM") == "1":
+                    async with asyncio.TaskGroup() as group:
+                        pending = group.create_task(mcp.start(args))
+                        async with asyncio.timeout(30):
+                            while not self.db.with_suffix(".close").exists():
+                                if pending.done():
+                                    raise RuntimeError("Creation completed before stream closure")
+                                await asyncio.sleep(0.01)
+                        pending.cancel()
+                    if not pending.cancelled():
+                        raise RuntimeError("Creation did not abort")
+                    await client.aclose()
+                    with closing(connect(self.db)) as conn, conn:
+                        record(conn, self.operation_id, "delegate_closed_mcp_stream")
+                    raise RuntimeError("Injected MCP response stream closure")
+                handle = await mcp.start(args)
             except NativeReleaseStopped:
                 with closing(connect(self.db)) as conn, conn:
                     record(conn, self.operation_id, "mcp_release_denied_after_admission_stop")
