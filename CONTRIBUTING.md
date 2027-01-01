@@ -8,7 +8,7 @@ uv run --locked --extra aaif python -m unittest discover -s tests -v
 ```
 
 The unit suite runs without Docker or the upstream executables. For changes to
-the live stack, also run the [AAIF episode](README.md#run-the-episode) and include
+the live stack, also run the [AAIF episode](docs/aaif.md#run-the-episode) and include
 the scenario, the Stop Receipt verdict, and any failed checks in your report.
 For benchmark changes, include the case IDs, seed, repetitions, and raw outcome
 counts. Use `benchmark-results/` for new local reports.

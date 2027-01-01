@@ -22,7 +22,7 @@ original task. The unrelated MCP owner receives zero cancels in all six runs.
 ## Stream closure across owner restart
 
 [Full four-run trace](benchmark-native-stream-closure-pair.json) ·
-[Run it locally](README.md#compare-stream-closure-with-durable-stop) ·
+[Run it locally](docs/aaif.md#compare-stream-closure-with-durable-stop) ·
 [Offline checks](tests/test_stream_closure_evidence.py)
 
 | When the delegate closed its HTTP request | Additional protection | Dispatches | Tasks accepted | Native cancels | Target writes | Peer writes | Receipt |
@@ -80,4 +80,4 @@ The restart test demonstrates process recovery with the same persistent
 database.
 
 [Full owner-restart trace](benchmark-native-owner-restart-pair.json) ·
-[Reproduction commands](README.md#stop-a-tool-call-before-the-mcp-owner-accepts-it)
+[Reproduction commands](docs/aaif.md#stop-a-tool-call-before-the-mcp-owner-accepts-it)

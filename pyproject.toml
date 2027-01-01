@@ -49,7 +49,7 @@ only-include = [
 [tool.hatch.build.targets.sdist]
 only-include = [
     ".goose/skills/lastsignal-release-review/SKILL.md", "AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md",
-    "LICENSE", "LICENSES", "README.md", "pyproject.toml", "uv.lock", "tests",
+    "LICENSE", "LICENSES", "README.md", "pyproject.toml", "uv.lock", "tests", "docs",
     "a2a_fixture.py", "aaif_integration", "benchmark-native-pair.json", "benchmark-native-lost-reply.json",
     "benchmark-native-missing-handle.json", "benchmark-native-missing-handle-pair.json",
     "benchmark-native-before-send-crash.json", "benchmark-native-recovered-stop.json",
