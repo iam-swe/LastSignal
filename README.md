@@ -120,7 +120,7 @@ errors and failed live episode checks produce a nonzero exit.
 
 ### Expanded Stop Receipt v2 benchmark
 
-On revision `803098f`, four fixed shuffle seeds produced 1,984 scripted trials
+On revision `56efedd`, four fixed shuffle seeds produced 1,984 scripted trials
 and 124 no-Stop controls. Each seed runs the same 16 schedules in all four modes
 in a different order, for 31 repetitions per schedule and mode in total.
 
