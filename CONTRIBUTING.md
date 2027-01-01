@@ -1,5 +1,8 @@
 # Contributing to LastSignal
 
+Contributions are welcome. Please fork the repository, create a feature branch
+and submit a pull request describing your changes and how you tested them.
+
 Use Python 3.12 and `uv` from the repository root.
 
 ```bash
